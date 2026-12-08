@@ -182,7 +182,7 @@ jobs:
 
       - name: Upload shipped exe smoke diagnostics
         if: failure()
-        uses: actions/upload-artifact@4fa18b2e23a24590edc98d6d5eaaa551ffb9d4a0
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: shipped-smoke-diagnostics
           if-no-files-found: ignore
@@ -202,7 +202,7 @@ jobs:
 
       - name: Upload app log artifact (shipped smoke)
         if: failure()
-        uses: actions/upload-artifact@4fa18b2e23a24590edc98d6d5eaaa551ffb9d4a0
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: shipped-smoke-app-log
           if-no-files-found: ignore
