@@ -436,7 +436,7 @@ from .content_limits import (
     largest_page_decompressed_mib,
     read_stream_bytes_bounded,
 )
-from .errors import CadcompPageTimeout, OptimiseCancelled
+from .errors import CadcompPageTimeout, CadcompPoolSpawnStall, OptimiseCancelled
 
 _W_PDF = {}
 _ACTIVE_CADCOMP_POOL = None
@@ -645,11 +645,16 @@ def _pool_apply_all(
     ):
         job_starts = tasks[0][1].get("job_starts")
     pending: dict = {}
-    submitted_at: dict = {}
     for task in tasks:
         ar = pool.apply_async(func, (task,))
         pending[ar] = task
-        submitted_at[ar] = time.monotonic()
+    last_progress_at = time.monotonic()
+    seen_started: set[int] = set()
+
+    def _mark_progress() -> None:
+        nonlocal last_progress_at
+        last_progress_at = time.monotonic()
+
     while pending:
         _cadcomp_check_cancel(cancel)
         progressed = False
@@ -665,25 +670,36 @@ def _pool_apply_all(
                     _job_start_clear(job_starts, task[2])
                 if on_each_complete is not None:
                     on_each_complete()
+                _mark_progress()
                 progressed = True
                 continue
+            if job_starts is not None and len(task) >= 3:
+                pi = task[2]
+                if (
+                    isinstance(pi, int)
+                    and pi not in seen_started
+                    and _job_start_read(job_starts, pi) is not None
+                ):
+                    seen_started.add(pi)
+                    _mark_progress()
             if job_starts is None or len(task) < 3:
                 continue
             started = _job_start_read(job_starts, task[2])
             if started is None:
-                stall_s = time.monotonic() - submitted_at[ar]
-                if stall_s > _POOL_SPAWN_STALL_S:
-                    _terminate_cadcomp_pool(pool)
-                    raise CadcompPageTimeout(
-                        "Compressing linework pool worker failed to start. "
-                        "The original was not changed."
-                    )
                 continue
             limit = _task_page_timeout_s(task, page_timeouts, timeout_s)
             if time.monotonic() - started > limit:
                 _terminate_cadcomp_pool(pool)
                 raise CadcompPageTimeout(
                     "Compressing linework took too long on one page. The original was not changed."
+                )
+        if pending:
+            stall_s = time.monotonic() - last_progress_at
+            if stall_s > _POOL_SPAWN_STALL_S:
+                _terminate_cadcomp_pool(pool)
+                raise CadcompPoolSpawnStall(
+                    "Parallel linework workers made no progress for "
+                    f"{stall_s:.0f} s (limit {_POOL_SPAWN_STALL_S:.0f} s)."
                 )
         if pending and not progressed:
             time.sleep(0.05)
@@ -783,6 +799,105 @@ def _segments_for_page(ins, chunks, unit_lens, cfg):
         else: lines, st = elide(sub, st)
         out.append(('\n'.join(lines) + '\n').encode('latin1'))
     return out
+
+
+def _cadcomp_fill_keys_inproc(
+    pdf,
+    src: str,
+    cfg: dict,
+    keys: list,
+    skip_pages: set[int],
+    inproc_parse_cache: _WorkerParseCache,
+    *,
+    progress,
+    cancel,
+    npages: int,
+    on_each_complete: Callable[[], None] | None,
+) -> None:
+    """Finish phase-1 keys in-process for pages the pool did not complete."""
+    _w_setup(src, cfg)
+    for pi in range(npages):
+        if pi in skip_pages or keys[pi] is not None:
+            continue
+        _cadcomp_check_cancel(cancel)
+        if progress is not None or on_each_complete is not None:
+            _cadcomp_emit_progress(
+                progress,
+                cancel,
+                0.45 * (pi + 1) / max(1, npages),
+                "Compressing linework",
+            )
+        try:
+            ins, chunks = _page_instrs(
+                pdf,
+                pi,
+                cfg,
+                src=src,
+                parse_cache=inproc_parse_cache,
+            )
+        except PageContentTooLarge:
+            raise
+        except IndexError:
+            _LOG.warning("Skipping page %s after linework index failure", pi)
+            skip_pages.add(pi)
+            keys[pi] = []
+            continue
+        except (
+            PageContentUnreadable,
+            UnicodeDecodeError,
+            pikepdf.PdfError,
+        ):
+            skip_pages.add(pi)
+            keys[pi] = []
+            continue
+        keys[pi] = _chunk_keys(ins, chunks)
+        del ins
+        if on_each_complete is not None:
+            on_each_complete()
+
+
+def _cadcomp_fill_seg_bytes_inproc(
+    pdf,
+    src: str,
+    cfg: dict,
+    seg_bytes: list,
+    unit_lens,
+    skip_pages: set[int],
+    inproc_parse_cache: _WorkerParseCache,
+    *,
+    progress,
+    cancel,
+    npages: int,
+    on_each_complete: Callable[[], None] | None,
+) -> None:
+    for pi in range(npages):
+        if pi in skip_pages or seg_bytes[pi] is not None:
+            continue
+        _cadcomp_check_cancel(cancel)
+        _cadcomp_emit_progress(
+            progress,
+            cancel,
+            0.45 + 0.4 * (pi + 1) / max(1, npages),
+            "Compressing linework",
+        )
+        cached = inproc_parse_cache.pop((src, pi))
+        if cached is not None:
+            ins, chunks = cached
+        else:
+            try:
+                ins, chunks = _page_instrs(pdf, pi, cfg)
+            except PageContentTooLarge:
+                raise
+            except IndexError:
+                _LOG.warning("Skipping page %s after linework index failure", pi)
+                skip_pages.add(pi)
+                continue
+            except PageContentUnreadable:
+                skip_pages.add(pi)
+                continue
+        seg_bytes[pi] = _segments_for_page(ins, chunks, unit_lens[pi], cfg)
+        if on_each_complete is not None:
+            on_each_complete()
 
 
 def _w_phase2_page(args):
@@ -887,6 +1002,26 @@ def _cadcomp_body(a) -> dict:
                         keys[pi] = []
                     else:
                         keys[pi] = k
+            except CadcompPoolSpawnStall as stall:
+                _LOG.warning(
+                    "Cadcomp pool stalled during phase 1 (%s); finishing in-process.",
+                    stall,
+                )
+                _terminate_cadcomp_pool(owned_pool)
+                owned_pool = None
+                pool = None
+                _cadcomp_fill_keys_inproc(
+                    pdf,
+                    a.src,
+                    cfg,
+                    keys,
+                    skip_pages,
+                    inproc_parse_cache,
+                    progress=progress,
+                    cancel=cancel,
+                    npages=npages,
+                    on_each_complete=_phase1_done,
+                )
             except Exception:
                 _terminate_cadcomp_pool(owned_pool)
                 raise
@@ -907,27 +1042,63 @@ def _cadcomp_body(a) -> dict:
                     "Compressing linework",
                 )
 
-            try:
-                for pi, segs in _pool_apply_all(
-                    pool,
-                    _w_phase2_page,
-                    [
-                        (a.src, cfg, i, unit_lens[i])
-                        for i in range(npages)
-                        if i not in skip_pages
-                    ],
-                    timeout_s=default_timeout_s,
-                    page_timeouts=page_timeouts,
-                    job_starts=job_starts_arr,
+            if pool:
+                try:
+                    for pi, segs in _pool_apply_all(
+                        pool,
+                        _w_phase2_page,
+                        [
+                            (a.src, cfg, i, unit_lens[i])
+                            for i in range(npages)
+                            if i not in skip_pages
+                        ],
+                        timeout_s=default_timeout_s,
+                        page_timeouts=page_timeouts,
+                        job_starts=job_starts_arr,
+                        cancel=cancel,
+                        on_each_complete=_phase2_done,
+                    ):
+                        if segs == _PAGE_CONTENT_TOO_LARGE_MARKER:
+                            raise PageContentTooLarge()
+                        seg_bytes[pi] = segs
+                except CadcompPoolSpawnStall as stall:
+                    _LOG.warning(
+                        "Cadcomp pool stalled during phase 2 (%s); finishing in-process.",
+                        stall,
+                    )
+                    _terminate_cadcomp_pool(owned_pool)
+                    owned_pool = None
+                    pool = None
+                    _cadcomp_fill_seg_bytes_inproc(
+                        pdf,
+                        a.src,
+                        cfg,
+                        seg_bytes,
+                        unit_lens,
+                        skip_pages,
+                        inproc_parse_cache,
+                        progress=progress,
+                        cancel=cancel,
+                        npages=npages,
+                        on_each_complete=_phase2_done,
+                    )
+                except Exception:
+                    _terminate_cadcomp_pool(owned_pool)
+                    raise
+            else:
+                _cadcomp_fill_seg_bytes_inproc(
+                    pdf,
+                    a.src,
+                    cfg,
+                    seg_bytes,
+                    unit_lens,
+                    skip_pages,
+                    inproc_parse_cache,
+                    progress=progress,
                     cancel=cancel,
+                    npages=npages,
                     on_each_complete=_phase2_done,
-                ):
-                    if segs == _PAGE_CONTENT_TOO_LARGE_MARKER:
-                        raise PageContentTooLarge()
-                    seg_bytes[pi] = segs
-            except Exception:
-                _terminate_cadcomp_pool(owned_pool)
-                raise
+                )
         else:
             # workers == 0: in-process only; no per-page wall-clock timeout (cancel only).
             _w_setup(a.src, cfg)
@@ -992,6 +1163,9 @@ def _cadcomp_body(a) -> dict:
         _terminate_cadcomp_pool(owned_pool)
         raise
     except CadcompPageTimeout:
+        _terminate_cadcomp_pool(owned_pool)
+        raise
+    except CadcompPoolSpawnStall:
         _terminate_cadcomp_pool(owned_pool)
         raise
     finally:

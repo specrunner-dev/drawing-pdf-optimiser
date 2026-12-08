@@ -12,6 +12,10 @@ class CadcompPageTimeout(Exception):
     """A single page exceeded the cadcomp time limit."""
 
 
+class CadcompPoolSpawnStall(Exception):
+    """Parallel cadcomp workers made no start/finish progress within the stall window."""
+
+
 KEPT_ORIGINAL_STATUS_LABEL = "Kept original"
 
 PROTECTED_ORIGINAL_MESSAGE = (
@@ -30,6 +34,16 @@ def user_message(exc: BaseException) -> str:
     if isinstance(exc, CadcompPageTimeout):
         return (
             "Compressing linework took too long on one page. The original was not changed."
+        )
+    if isinstance(exc, CadcompPoolSpawnStall):
+        detail = str(exc).strip()
+        if detail:
+            return (
+                f"Parallel linework compression stalled ({detail}). "
+                "The original was not changed."
+            )
+        return (
+            "Parallel linework compression stalled. The original was not changed."
         )
     if isinstance(exc, PageContentTooLarge):
         return str(exc)
