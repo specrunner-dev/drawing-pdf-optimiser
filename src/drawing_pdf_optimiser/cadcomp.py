@@ -648,18 +648,15 @@ def _pool_apply_all(
     for task in tasks:
         ar = pool.apply_async(func, (task,))
         pending[ar] = task
-    last_progress_at = time.monotonic()
-    seen_started: set[int] = set()
-
-    def _mark_progress() -> None:
-        nonlocal last_progress_at
-        last_progress_at = time.monotonic()
+    pool_started_at = time.monotonic()
+    spawn_started = False
 
     while pending:
         _cadcomp_check_cancel(cancel)
         progressed = False
         for ar, task in list(pending.items()):
             if ar.ready():
+                spawn_started = True
                 try:
                     yield ar.get(timeout=0)
                 except Exception:
@@ -670,18 +667,12 @@ def _pool_apply_all(
                     _job_start_clear(job_starts, task[2])
                 if on_each_complete is not None:
                     on_each_complete()
-                _mark_progress()
                 progressed = True
                 continue
             if job_starts is not None and len(task) >= 3:
                 pi = task[2]
-                if (
-                    isinstance(pi, int)
-                    and pi not in seen_started
-                    and _job_start_read(job_starts, pi) is not None
-                ):
-                    seen_started.add(pi)
-                    _mark_progress()
+                if isinstance(pi, int) and _job_start_read(job_starts, pi) is not None:
+                    spawn_started = True
             if job_starts is None or len(task) < 3:
                 continue
             started = _job_start_read(job_starts, task[2])
@@ -693,12 +684,12 @@ def _pool_apply_all(
                 raise CadcompPageTimeout(
                     "Compressing linework took too long on one page. The original was not changed."
                 )
-        if pending:
-            stall_s = time.monotonic() - last_progress_at
+        if pending and not spawn_started:
+            stall_s = time.monotonic() - pool_started_at
             if stall_s > _POOL_SPAWN_STALL_S:
                 _terminate_cadcomp_pool(pool)
                 raise CadcompPoolSpawnStall(
-                    "Parallel linework workers made no progress for "
+                    "Parallel linework pool workers failed to start within "
                     f"{stall_s:.0f} s (limit {_POOL_SPAWN_STALL_S:.0f} s)."
                 )
         if pending and not progressed:
@@ -870,6 +861,7 @@ def _cadcomp_fill_seg_bytes_inproc(
     npages: int,
     on_each_complete: Callable[[], None] | None,
 ) -> None:
+    _w_setup(src, cfg)
     for pi in range(npages):
         if pi in skip_pages or seg_bytes[pi] is not None:
             continue
