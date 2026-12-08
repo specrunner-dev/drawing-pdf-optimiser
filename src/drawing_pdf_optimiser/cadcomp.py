@@ -567,20 +567,14 @@ def terminate_active_cadcomp_pool() -> None:
 
 
 def _pool_spawn_executable() -> str:
-    from pathlib import Path
     import sys
 
     if not getattr(sys, "frozen", False):
         return sys.executable
-    root = Path(sys.executable).resolve().parent
-    candidates = [
-        root.parent / "DrawingPDFOptimiserSpawnSmoke" / "DrawingPDFOptimiserSpawnSmoke.exe",
-        root / "DrawingPDFOptimiserSpawnSmoke" / "DrawingPDFOptimiserSpawnSmoke.exe",
-        root / "DrawingPDFOptimiserSpawnSmoke.exe",
-    ]
-    for path in candidates:
-        if path.is_file():
-            return str(path)
+    # Pool workers must re-exec the same PyInstaller bundle as the parent process.
+    # Pointing mp.set_executable at a sibling DrawingPDFOptimiserSpawnSmoke.exe breaks
+    # Windows spawn (mismatched bootstrap / _MEIPASS): workers never start and the parent
+    # spins in _pool_apply_all until CI kills it.
     return sys.executable
 
 
@@ -632,6 +626,9 @@ def _task_page_timeout_s(
     return default_timeout_s
 
 
+_POOL_SPAWN_STALL_S = 90.0
+
+
 def _pool_apply_all(
     pool,
     func,
@@ -648,9 +645,11 @@ def _pool_apply_all(
     ):
         job_starts = tasks[0][1].get("job_starts")
     pending: dict = {}
+    submitted_at: dict = {}
     for task in tasks:
         ar = pool.apply_async(func, (task,))
         pending[ar] = task
+        submitted_at[ar] = time.monotonic()
     while pending:
         _cadcomp_check_cancel(cancel)
         progressed = False
@@ -672,6 +671,13 @@ def _pool_apply_all(
                 continue
             started = _job_start_read(job_starts, task[2])
             if started is None:
+                stall_s = time.monotonic() - submitted_at[ar]
+                if stall_s > _POOL_SPAWN_STALL_S:
+                    _terminate_cadcomp_pool(pool)
+                    raise CadcompPageTimeout(
+                        "Compressing linework pool worker failed to start. "
+                        "The original was not changed."
+                    )
                 continue
             limit = _task_page_timeout_s(task, page_timeouts, timeout_s)
             if time.monotonic() - started > limit:

@@ -1,6 +1,8 @@
 """Cadcomp pool page timeout uses worker start, not submit."""
 from __future__ import annotations
 
+from multiprocessing import Array
+
 import pytest
 
 import drawing_pdf_optimiser.cadcomp as cadcomp_mod
@@ -40,6 +42,48 @@ def test_pool_apply_timeout_measures_worker_runtime(monkeypatch):
                 tasks,
                 timeout_s=50.0,
                 page_timeouts=[50.0],
+                cancel=None,
+                on_each_complete=None,
+            )
+        )
+
+
+def test_pool_apply_spawn_stall(monkeypatch):
+    t = {"v": 0.0}
+
+    def _mono() -> float:
+        return t["v"]
+
+    def _sleep(delta: float) -> None:
+        t["v"] += delta
+
+    monkeypatch.setattr(cadcomp_mod.time, "monotonic", _mono)
+    monkeypatch.setattr(cadcomp_mod.time, "sleep", _sleep)
+    monkeypatch.setattr(cadcomp_mod, "_POOL_SPAWN_STALL_S", 5.0)
+
+    job_starts = Array("d", [cadcomp_mod._JOB_START_UNSET])
+    tasks = [("src", {}, 0)]
+
+    class _AR:
+        def ready(self) -> bool:
+            return False
+
+        def get(self, timeout: float = 0):
+            return (0, [])
+
+    class _Pool:
+        def apply_async(self, func, args):
+            return _AR()
+
+    with pytest.raises(CadcompPageTimeout):
+        list(
+            cadcomp_mod._pool_apply_all(
+                _Pool(),
+                None,
+                tasks,
+                timeout_s=50.0,
+                page_timeouts=[50.0],
+                job_starts=job_starts,
                 cancel=None,
                 on_each_complete=None,
             )
