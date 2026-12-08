@@ -1,0 +1,21 @@
+.env
+.env.*
+!.env.example
+*.key
+bench/
+dist/
+build/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.spec.bak
+*.egg-info/
+src/drawing_pdf_optimiser/_build_version.py
+msix/
+packaging/licenses/
+*.pdf
+!tests/fixtures/*.pdf
+# Rust extension build output
+rust/dpo_rust/target/
+rust-wheels/

@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drawing-pdf-optimiser"
+version = "1.0.0"
+description = "Shrink architectural drawing-set PDFs on your PC. No uploads."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "SpecRunner Limited"}]
+dependencies = [
+    "pikepdf==10.18.3",
+    "Pillow==13.0.0",
+    "deflate==0.9.0",
+    "numpy==2.4.6",
+    "pypdfium2==5.15.2",
+    "tkinterdnd2==0.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+    "pytest-timeout==2.4.0",
+    "pyinstaller==6.22.3",
+    "pefile==2024.8.26",
+    "pywin32-ctypes==0.2.3",
+]
+
+[project.scripts]
+drawing-pdf-optimiser = "drawing_pdf_optimiser.gui:main"
+drawing-pdf-optimiser-cli = "drawing_pdf_optimiser.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+timeout = 600
+markers = ["needs_spawn: run PDFium in an isolated subprocess"]

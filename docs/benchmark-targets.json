@@ -1,0 +1,27 @@
+{
+  "westmead-wceol-architectural.pdf": {
+    "good": 12166976,
+    "better": 10802822,
+    "best": 10210522
+  },
+  "richmond-river-hs-sitewide-architectural.pdf": {
+    "good": 151530567,
+    "better": 99954151,
+    "best": 65596222
+  },
+  "rouse-hill-hospital-architectural.pdf": {
+    "good": 5926573,
+    "better": 5608811,
+    "best": 5577256
+  },
+  "corrimal-coke-works-civil-plans.pdf": {
+    "good": 23667087,
+    "better": 22980599,
+    "best": 20517432
+  },
+  "ivanhoe-estate-concept-engineering-plans.pdf": {
+    "good": 9526815,
+    "better": 9137099,
+    "best": 9127812
+  }
+}

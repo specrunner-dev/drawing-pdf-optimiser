@@ -1,0 +1,2 @@
+# Use requirements-lock.txt for reproducible installs (includes hashes).
+-r requirements-lock.txt

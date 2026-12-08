@@ -1,0 +1,636 @@
+"""Window behaviour for the usability features (needs a display; skipped without one)."""
+from __future__ import annotations
+
+import gc
+import json
+import os
+import os.path as ospath
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+
+import pytest
+
+import drawing_pdf_optimiser.gui as gui
+from drawing_pdf_optimiser.outputs import ClashChoice, default_output_dir
+from drawing_pdf_optimiser.pipeline import OptimiseResult
+from drawing_pdf_optimiser.settings import Settings, load_settings
+
+
+def _teardown_tk_root(root: tk.Misc, *holders: object) -> None:
+    """Destroy a test window and drop Tcl Variables on this thread.
+
+    If a StringVar (or similar) outlives the window, Python may finalise it
+    later on a worker thread, for example the helper-ready reader. That
+    raises RuntimeError: main thread is not in main loop, and can make a
+    later test treat a short read as 'PDFium worker did not become ready'
+    instead of the ready-timeout message.
+    """
+    seen: set[int] = set()
+
+    def _walk(obj: object) -> None:
+        if obj is None or id(obj) in seen:
+            return
+        seen.add(id(obj))
+        if isinstance(obj, tk.Variable):
+            try:
+                obj._tk = None
+            except Exception:
+                pass
+            return
+        if isinstance(obj, tk.Misc):
+            try:
+                for child in obj.winfo_children():
+                    _walk(child)
+            except tk.TclError:
+                pass
+            for value in list(vars(obj).values()):
+                if isinstance(value, (tk.Variable, tk.Misc)):
+                    _walk(value)
+
+    try:
+        _walk(root)
+        for holder in holders:
+            _walk(holder)
+    except tk.TclError:
+        pass
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass
+    gc.collect()
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    monkeypatch.setenv("DPO_SETTINGS_DIR", str(tmp_path / "settings"))
+    try:
+        root = gui._make_root()
+    except tk.TclError:
+        pytest.skip("no display")
+    root.withdraw()
+    frame = gui.OptimiserFrame(root, Settings())
+    frame.pack()
+    yield frame
+    _teardown_tk_root(root, frame)
+
+
+def _log_text(frame) -> str:
+    return frame.log.get("1.0", tk.END)
+
+
+def _pump(frame, until, timeout=180):
+    """Run the Tk main loop (the worker thread needs it) until ``until()`` is true."""
+    root = frame.winfo_toplevel()
+    deadline = time.monotonic() + timeout
+
+    def check() -> None:
+        if until() or time.monotonic() > deadline:
+            root.quit()
+        else:
+            root.after(50, check)
+
+    root.after(50, check)
+    root.mainloop()
+    assert until(), "timed out"
+
+
+def test_default_output_folder_is_shown(app):
+    assert app._out_dir_full == str(default_output_dir())
+
+
+def test_changed_output_folder_is_remembered(app, tmp_path, monkeypatch):
+    chosen = tmp_path / "mine"
+    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **kw: str(chosen))
+    app._choose_output_dir()
+    assert app._out_dir_full == str(chosen)
+    assert load_settings().output_dir == str(chosen)
+    # A new window picks it up again.
+    again = gui.OptimiserFrame(app.winfo_toplevel())
+    assert again._out_dir_full == str(chosen)
+
+
+def test_cancelling_the_folder_dialog_changes_nothing(app, monkeypatch):
+    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **kw: "")
+    app._choose_output_dir()
+    assert app.settings.output_dir is None
+
+
+def test_reset_to_default_folder(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("DPO_SETTINGS_DIR", str(tmp_path / "settings"))
+    chosen = tmp_path / "mine"
+    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **kw: str(chosen))
+    app._choose_output_dir()
+    assert app._out_dir_full == str(chosen)
+    app._reset_output_dir()
+    assert app.settings.output_dir is None
+    assert app._out_dir_full == str(default_output_dir())
+    assert load_settings().output_dir is None
+
+
+def test_skip_checks_is_off_by_default_and_warns_when_switched_on(app, monkeypatch):
+    assert app.skip_checks_var.get() is False
+    seen = []
+    monkeypatch.setattr(
+        gui.messagebox, "askokcancel", lambda title, msg, **kw: seen.append(msg) or True
+    )
+    app.skip_checks_var.set(True)
+    app._on_skip_checks_toggled()
+    assert app.skip_checks_var.get() is True
+    assert seen and "look over the optimised PDF" in seen[0]
+    assert "Checks stay off until you switch them back on." in seen[0]
+    assert "Switch checks off?" in seen[0]
+    assert "for this run" not in seen[0]
+    assert "\u2014" not in seen[0]
+
+
+def test_declining_the_warning_switches_it_back_off(app, monkeypatch):
+    monkeypatch.setattr(gui.messagebox, "askokcancel", lambda *a, **kw: False)
+    app.skip_checks_var.set(True)
+    app._on_skip_checks_toggled()
+    assert app.skip_checks_var.get() is False
+
+
+def test_skip_checks_stays_on_for_the_session_only(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(gui.messagebox, "askokcancel", lambda *a, **kw: True)
+    app.skip_checks_var.set(True)
+    app._on_skip_checks_toggled()
+    app._finish_busy()
+    assert app.skip_checks_var.get() is True
+    path = tmp_path / "settings" / "settings.json"
+    if path.is_file():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert "skip" not in str(data).lower()
+
+
+def test_switching_off_needs_no_warning(app, monkeypatch):
+    monkeypatch.setattr(
+        gui.messagebox, "askokcancel", lambda *a, **kw: pytest.fail("no warning")
+    )
+    app.skip_checks_var.set(False)
+    app._on_skip_checks_toggled()
+
+
+def test_drop_one_pdf(app, tmp_path):
+    pdf = tmp_path / "Plans.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    app.handle_dropped([str(pdf)])
+    assert app._queue == [str(pdf)]
+    assert "Plans.pdf" in _log_text(app)
+    assert app.drop_note_var.get() == ""
+
+
+def test_open_pdf_accepts_only_one_file_and_replaces(app, tmp_path, monkeypatch):
+    first = tmp_path / "first.pdf"
+    second = tmp_path / "second.pdf"
+    first.write_bytes(b"%PDF-1.4")
+    second.write_bytes(b"%PDF-1.4")
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **kw: str(first))
+    app._open_files()
+    assert app._queue == [str(first)]
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **kw: str(second))
+    app._open_files()
+    assert app._queue == [str(second)]
+    assert "Replaced waiting file with second.pdf" in _log_text(app)
+
+
+def test_open_pdf_cancelled_leaves_queue_alone(app, tmp_path, monkeypatch):
+    pdf = tmp_path / "Plans.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    app._set_chosen_pdf(str(pdf))
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **kw: "")
+    app._open_files()
+    assert app._queue == [str(pdf)]
+
+
+def test_add_pdf_paths_rejects_more_than_one(app, tmp_path):
+    a = tmp_path / "a.pdf"
+    b = tmp_path / "b.pdf"
+    a.write_bytes(b"x")
+    b.write_bytes(b"x")
+    app.add_pdf_paths([str(a), str(b)])
+    assert app._queue == []
+    assert "one PDF at a time" in _log_text(app)
+    app.add_pdf_paths([str(a)])
+    assert app._queue == [str(a)]
+
+
+def test_multi_file_drop_uses_first_pdf_and_note(app, tmp_path):
+    a = tmp_path / "a.pdf"
+    b = tmp_path / "b.pdf"
+    a.write_bytes(b"%PDF-1.4")
+    b.write_bytes(b"%PDF-1.4")
+    app.handle_dropped([str(a), str(b)])
+    assert app._queue == [str(a)]
+    assert app.drop_note_var.get() == "One file at a time. Using the first PDF."
+
+
+def test_drop_rejects_non_pdf(app, tmp_path):
+    txt = tmp_path / "c.txt"
+    txt.write_bytes(b"x")
+    app.handle_dropped([str(txt)])
+    assert "not a PDF" in _log_text(app)
+    app.handle_dropped([str(tmp_path / "missing.pdf")])
+    assert app._queue == []
+
+
+def test_drop_is_ignored_while_busy(app, tmp_path):
+    pdf = tmp_path / "a.pdf"
+    pdf.write_bytes(b"x")
+    app._busy = True
+    app.handle_dropped([str(pdf)])
+    assert app._queue == []
+    assert "wait" in _log_text(app).lower()
+
+
+def test_drop_is_wired_up(app):
+    pytest.importorskip("tkinterdnd2")
+    assert app.enable_drop() is True
+
+
+def test_tally_and_reset(app, monkeypatch, tmp_path):
+    r = OptimiseResult(
+        success=True, kept_original=False, in_path="a.pdf", out_path="o.pdf",
+        preset="good", bytes_in=10_000_000, bytes_out=4_000_000, percent_saved=60.0,
+        seconds=1.0, message="Done.", verify_ok=True,
+    )
+    app._finish_file_result(r, "File 1 of 1")
+    assert app.tally_var.get() == "Measured savings from completed runs: 6.0 MB"
+    assert load_settings().total_saved_bytes == 6_000_000
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **kw: False)
+    app._reset_tally()
+    assert app.settings.total_saved_bytes == 6_000_000
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **kw: True)
+    app._reset_tally()
+    assert app.tally_var.get() == "Measured savings from completed runs: 0.0 MB"
+    assert load_settings().total_saved_bytes == 0
+
+
+def test_failed_run_does_not_change_the_tally(app):
+    r = OptimiseResult(
+        success=False, kept_original=True, in_path="a.pdf", out_path=None,
+        preset="good", bytes_in=10, bytes_out=None, percent_saved=None,
+        seconds=1.0, message="x", verify_ok=False,
+    )
+    app._finish_file_result(r, "File 1 of 1")
+    assert app.settings.total_saved_bytes == 0
+
+
+def test_eta_label_says_estimating_then_a_time(app):
+    app._reset_progress()
+    app._set_progress(0.0, "x")
+    app._set_progress(0.01, "x")
+    assert app.progress_eta.cget("text") == "Estimating"
+    app._set_progress(1.0, "Done")
+    assert app.progress_eta.cget("text") == ""
+
+
+def _run_one(app, src: Path, out_dir: Path, monkeypatch, *, skip=False, clash=None):
+    app.settings.output_dir = str(out_dir)
+    app.out_dir_var.set(str(out_dir))
+    app.skip_checks_var.set(skip)
+    if clash is not None:
+        monkeypatch.setattr(app, "_ask_name_clash", lambda p: clash)
+    app._queue.append(str(src))
+    app._run_queue()
+    _pump(app, lambda: not app._busy)
+
+
+def test_run_saves_to_the_chosen_folder_and_keeps_the_original(
+    app, compressible_pdf, tmp_path, monkeypatch
+):
+    src = tmp_path / "Plans.pdf"
+    src.write_bytes(compressible_pdf.read_bytes())
+    before = src.read_bytes()
+    out_dir = tmp_path / "out" / "new"
+    _run_one(app, src, out_dir, monkeypatch, skip=True)
+    out = out_dir / "Plans-optimised.pdf"
+    assert out.is_file()
+    assert src.read_bytes() == before
+    text = _log_text(app)
+    assert "Checks were skipped" in text
+    assert app.settings.total_saved_bytes > 0
+
+
+def test_checks_reminder_not_shown_when_checks_ran(
+    app, compressible_pdf, tmp_path, monkeypatch
+):
+    src = tmp_path / "Plans.pdf"
+    src.write_bytes(compressible_pdf.read_bytes())
+    _run_one(app, src, tmp_path / "out", monkeypatch, skip=False)
+    assert (tmp_path / "out" / "Plans-optimised.pdf").is_file()
+    assert "Checks were skipped" not in _log_text(app)
+
+
+@pytest.mark.parametrize("choice", ["keep", "overwrite", "cancel"])
+def test_name_clash_choices(app, compressible_pdf, tmp_path, monkeypatch, choice):
+    src = tmp_path / "Plans.pdf"
+    src.write_bytes(compressible_pdf.read_bytes())
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    existing = out_dir / "Plans-optimised.pdf"
+    existing.write_bytes(b"old output")
+    pick = {
+        "keep": ClashChoice.KEEP_BOTH,
+        "overwrite": ClashChoice.OVERWRITE,
+        "cancel": ClashChoice.CANCEL,
+    }[choice]
+    _run_one(app, src, out_dir, monkeypatch, skip=True, clash=pick)
+    names = sorted(p.name for p in out_dir.iterdir())
+    if choice == "keep":
+        assert existing.read_bytes() == b"old output"
+        assert names == ["Plans-optimised (2).pdf", "Plans-optimised.pdf"]
+    elif choice == "overwrite":
+        assert names == ["Plans-optimised.pdf"]
+        assert existing.read_bytes()[:5] == b"%PDF-"
+    else:
+        assert names == ["Plans-optimised.pdf"]
+        assert existing.read_bytes() == b"old output"
+        assert "skipped" in _log_text(app)
+    assert src.read_bytes() == compressible_pdf.read_bytes()
+
+
+def test_unusable_save_folder_gives_a_plain_message(
+    app, compressible_pdf, tmp_path, monkeypatch
+):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a file, not a folder")
+    src = tmp_path / "Plans.pdf"
+    src.write_bytes(compressible_pdf.read_bytes())
+    _run_one(app, src, blocker / "sub", monkeypatch, skip=True)
+    assert "Choose another folder" in _log_text(app)
+
+
+def test_name_clash_dialog_closes_when_cancelled(app):
+    result: dict = {"choice": None, "error": None}
+    existing = Path("taken-optimised.pdf")
+
+    def worker() -> None:
+        try:
+            result["choice"] = app._ask_name_clash(existing)
+        except Exception as exc:
+            result["error"] = exc
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+
+    def dialog_up() -> bool:
+        root = app.winfo_toplevel()
+        return any(
+            isinstance(w, tk.Toplevel) and w.winfo_exists() for w in root.winfo_children()
+        )
+
+    _pump(app, dialog_up, timeout=10)
+    app._cancel.set()
+
+    def dialog_gone() -> bool:
+        root = app.winfo_toplevel()
+        leftover = [
+            w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()
+        ]
+        return result["choice"] is not None and not leftover
+
+    _pump(app, dialog_gone, timeout=10)
+    thread.join(timeout=5)
+    assert result["error"] is None
+    assert result["choice"] is ClashChoice.CANCEL
+    leftover = [
+        w
+        for w in app.winfo_toplevel().winfo_children()
+        if isinstance(w, tk.Toplevel) and w.winfo_exists()
+    ]
+    assert leftover == []
+
+
+def test_startup_cleans_stale_temp_files_in_the_save_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("DPO_SETTINGS_DIR", str(tmp_path / "settings"))
+    out = tmp_path / "out"
+    out.mkdir()
+    stale = out / ".dpo-leftover.tmp"
+    stale.write_bytes(b"abandoned")
+    keep = out / "keep.pdf"
+    keep.write_bytes(b"keep")
+    try:
+        root = gui._make_root()
+    except tk.TclError:
+        pytest.skip("no display")
+    root.withdraw()
+    frame = gui.OptimiserFrame(root, Settings(output_dir=str(out)))
+    try:
+        assert not stale.exists()
+        assert keep.read_bytes() == b"keep"
+    finally:
+        _teardown_tk_root(root, frame)
+
+
+def test_default_preset_is_balanced_on_fresh_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("DPO_SETTINGS_DIR", str(tmp_path / "settings"))
+    try:
+        root = gui._make_root()
+    except tk.TclError:
+        pytest.skip("no display")
+    root.withdraw()
+    frame = gui.OptimiserFrame(root)
+    try:
+        assert frame.preset_var.get() == "better"
+        assert frame.settings.preset == "better"
+    finally:
+        _teardown_tk_root(root, frame)
+
+
+def test_preset_display_label_mapping():
+    assert gui.PRESET_DISPLAY_ID["Balanced"] == "better"
+    assert gui.PRESET_DISPLAY_LABEL["good"] == "High Quality"
+
+
+def test_select_preset_persists(app, tmp_path):
+    app._select_preset("best")
+    assert app.preset_var.get() == "best"
+    assert load_settings().preset == "best"
+
+
+def test_auto_optimize_default_off_and_persists(app):
+    assert app.auto_opt_var.get() is False
+    app.auto_opt_var.set(True)
+    app._on_auto_opt_toggled()
+    assert load_settings().auto_optimize_on_drop is True
+
+
+def test_auto_optimize_triggers_on_drop_only(app, tmp_path, monkeypatch):
+    pdf = tmp_path / "auto.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    started = []
+
+    def fake_run():
+        started.append(True)
+        app._busy = False
+
+    monkeypatch.setattr(app, "_run_queue", fake_run)
+    app.auto_opt_var.set(True)
+    app._on_auto_opt_toggled()
+    app.handle_dropped([str(pdf)])
+    assert started == [True]
+    started.clear()
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **kw: str(pdf))
+    app._open_files()
+    assert started == []
+
+
+def test_kept_original_reason_in_row(app, tmp_path):
+    from drawing_pdf_optimiser.errors import KEPT_ORIGINAL_STATUS_LABEL
+
+    app._new_run_row(str(tmp_path / "fail.pdf"))
+    iid = app.tree.get_children()[0]
+    r = OptimiseResult(
+        success=False,
+        kept_original=True,
+        in_path=str(tmp_path / "fail.pdf"),
+        out_path=None,
+        preset="good",
+        bytes_in=1_000_000,
+        bytes_out=None,
+        percent_saved=None,
+        seconds=2.0,
+        message="Could not optimise this file.",
+        verify_ok=False,
+        failure_step="compressing images",
+    )
+    app._finish_file_result(r, "File 1 of 1", False, iid)
+    values = app.tree.item(iid, "values")
+    assert values[0] == KEPT_ORIGINAL_STATUS_LABEL
+    assert app._row_meta[iid].status_detail
+
+
+def test_about_dialog_uses_package_version(app, monkeypatch):
+    from drawing_pdf_optimiser import __version__
+
+    seen = []
+    monkeypatch.setattr(
+        gui.messagebox,
+        "showinfo",
+        lambda title, msg, **kw: seen.append(msg) or True,
+    )
+    app._show_about()
+    assert seen and f"Version {__version__}" in seen[0]
+
+
+def _set_profile_dir(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    if sys.platform == "win32":
+        monkeypatch.setenv("USERPROFILE", str(path))
+    else:
+        monkeypatch.setenv("HOME", str(path))
+
+
+def test_prepare_log_for_export_redacts_home(monkeypatch, tmp_path):
+    home = tmp_path / "very_secret_home_abc123"
+    home.mkdir()
+    _set_profile_dir(monkeypatch, home)
+    raw = f"Saved to {home}/Documents/Plans.pdf\n"
+    out = gui.prepare_log_for_export(raw)
+    assert "very_secret_home_abc123" not in out
+    if sys.platform == "win32":
+        assert "%USERPROFILE%" in out and "Documents/Plans.pdf" in out
+    else:
+        assert "~/Documents/Plans.pdf" in out
+
+
+def test_copy_log_redacts_clipboard(app, tmp_path, monkeypatch):
+    home = tmp_path / "clip_home_xyz"
+    home.mkdir()
+    _set_profile_dir(monkeypatch, home)
+    app.log.configure(state=tk.NORMAL)
+    app.log.delete("1.0", tk.END)
+    app.log.insert("1.0", f"Logged {home}/drawings/plan.pdf\n")
+    app.log.configure(state=tk.DISABLED)
+    clipped: list[str] = []
+    win = app.winfo_toplevel()
+    monkeypatch.setattr(win, "clipboard_clear", lambda: None)
+    monkeypatch.setattr(win, "clipboard_append", lambda text: clipped.append(text))
+
+    content = gui.prepare_log_for_export(app.log.get("1.0", tk.END))
+    win.clipboard_append(content)
+    assert clipped
+    assert "clip_home_xyz" not in clipped[0]
+    if sys.platform == "win32":
+        assert "%USERPROFILE%" in clipped[0]
+    else:
+        assert "~/drawings/plan.pdf" in clipped[0]
+
+
+def test_prepare_log_for_export_caps_to_last_megabyte():
+    line = "x" * 200 + "\n"
+    raw = line * 8000
+    out = gui.prepare_log_for_export(raw)
+    assert gui.LOG_TRUNCATED_PREFIX in out
+    assert len(out.encode("utf-8")) <= gui.LOG_EXPORT_MAX_BYTES + len(
+        gui.LOG_TRUNCATED_PREFIX.encode()
+    ) + 50
+
+
+def test_drop_stops_at_first_valid_pdf_without_statting_later(app, tmp_path, monkeypatch):
+    first = tmp_path / "first.pdf"
+    second = tmp_path / "second.pdf"
+    first.write_bytes(b"%PDF-1.4")
+    second.write_bytes(b"%PDF-1.4")
+    stat_calls: list[str] = []
+    real_isfile = ospath.isfile
+
+    def isfile(path) -> bool:
+        stat_calls.append(str(path))
+        return real_isfile(path)
+
+    monkeypatch.setattr(gui.os.path, "isfile", isfile)
+    app.handle_dropped([str(first), str(second)])
+    assert app._queue == [str(first)]
+    assert str(second) not in stat_calls
+
+
+def test_drop_skips_dead_path_without_stalling(app, tmp_path, monkeypatch):
+    good = tmp_path / "ok.pdf"
+    good.write_bytes(b"%PDF-1.4")
+    real_isfile = ospath.isfile
+
+    def isfile(path) -> bool:
+        if str(path).startswith("\\\\dead"):
+            raise OSError("The network path was not found.")
+        return real_isfile(path)
+
+    monkeypatch.setattr(gui.os.path, "isfile", isfile)
+    app.handle_dropped(["\\\\dead\\share\\missing.pdf", str(good)])
+    assert app._queue == [str(good)]
+
+
+def test_open_output_folder_uses_startfile(app, tmp_path, monkeypatch):
+    out = tmp_path / "saved"
+    out.mkdir()
+    app.settings.output_dir = str(out)
+    opened: list[str] = []
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    monkeypatch.setattr(
+        gui.os, "startfile", lambda p: opened.append(str(p)), raising=False
+    )
+    app._open_output_folder()
+    assert opened == [str(out)]
+
+
+def test_open_row_output_uses_startfile(app, tmp_path, monkeypatch):
+    pdf = tmp_path / "Plans-optimised.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    app._new_run_row(str(tmp_path / "Plans.pdf"))
+    iid = app.tree.get_children()[0]
+    meta = app._row_meta[iid]
+    meta.out_path = str(pdf)
+    opened: list[str] = []
+    monkeypatch.setattr(gui.sys, "platform", "win32")
+    monkeypatch.setattr(
+        gui.os, "startfile", lambda p: opened.append(str(p)), raising=False
+    )
+    monkeypatch.setattr(app.tree, "identify_row", lambda _y: iid)
+
+    class _Evt:
+        y = 0
+
+    app._open_row_output(_Evt())
+    assert opened == [str(pdf)]

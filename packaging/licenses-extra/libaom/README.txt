@@ -1,0 +1,1 @@
+libaom and libavif are not bundled when unused Pillow plugins are excluded from the build.

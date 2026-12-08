@@ -1,0 +1,226 @@
+"""A failed run says which step stopped, and leaves a local log with the traceback."""
+from __future__ import annotations
+
+import os
+import stat
+import sys
+from pathlib import Path
+
+import pikepdf
+import pytest
+
+from drawing_pdf_optimiser import pipeline, run_log
+from drawing_pdf_optimiser.errors import OptimiseCancelled, user_message
+from drawing_pdf_optimiser.pdf_access import (
+    PdfAccess,
+    classify_pdf_access,
+    classify_pdf_access_with_error,
+)
+from drawing_pdf_optimiser.pipeline import optimise
+
+
+def _log_text() -> str:
+    path = run_log.log_path()
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def test_log_dir_is_local_app_data_on_windows(monkeypatch, tmp_path):
+    monkeypatch.delenv("DPO_LOG_DIR", raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert run_log.log_dir() == tmp_path / "Drawing PDF Optimiser" / "Logs"
+
+
+def test_unexpected_error_names_the_step_and_is_logged(synthetic_vector_pdf, tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("linework exploded")
+
+    monkeypatch.setattr(pipeline, "run_cadcomp", boom)
+    out = tmp_path / "out.pdf"
+    with pytest.raises(RuntimeError) as info:
+        optimise(str(synthetic_vector_pdf), str(out), preset="good")
+    msg = user_message(info.value)
+    assert msg.startswith("Could not optimise this file.")
+    assert "compressing linework" in msg
+    assert "The original was not changed." in msg
+    assert str(run_log.log_path()) in msg
+    text = _log_text()
+    assert "step: compressing linework" in text
+    assert "RuntimeError: linework exploded" in text
+    assert "Traceback" in text
+    assert not out.exists()
+
+
+def test_same_failure_is_logged_once(synthetic_vector_pdf, tmp_path, monkeypatch):
+    monkeypatch.setattr(pipeline, "run_cadcomp", lambda *a, **k: 1 / 0)
+    with pytest.raises(ZeroDivisionError) as info:
+        optimise(str(synthetic_vector_pdf), str(tmp_path / "o.pdf"), preset="good")
+    run_log.log_failure("starting the run", info.value)
+    assert _log_text().count("ZeroDivisionError") == 1
+
+
+@pytest.fixture
+def locked_pdf_path(synthetic_vector_pdf, tmp_path) -> Path:
+    path = tmp_path / "locked.pdf"
+    with pikepdf.open(synthetic_vector_pdf) as pdf:
+        pdf.save(
+            path,
+            encryption=pikepdf.Encryption(
+                user="",
+                owner="owner-pw",
+                R=6,
+                allow=pikepdf.Permissions(extract=False, modify_other=False),
+            ),
+        )
+    return path
+
+
+def test_temp_folder_is_cleaned_when_encryption_setup_fails(
+    locked_pdf_path, tmp_path, monkeypatch
+):
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(
+        pipeline,
+        "encryption_for_output",
+        lambda src: (_ for _ in ()).throw(
+            RuntimeError("failed to read the encryption settings")
+        ),
+    )
+    with pytest.raises(RuntimeError) as info:
+        optimise(
+            str(locked_pdf_path),
+            str(tmp_path / "o.pdf"),
+            preset="good",
+            continue_on_locked=lambda name: True,
+        )
+    msg = user_message(info.value)
+    assert "reading the encryption settings" in msg
+    assert "password-protected" not in msg
+    assert str(run_log.log_path()) in msg
+    assert [p for p in tmp_path.iterdir() if p.name.startswith("dpo_")] == []
+
+
+def test_unopenable_file_gets_its_own_message_and_a_log(tmp_path):
+    bad = tmp_path / "broken.pdf"
+    bad.write_bytes(b"%PDF-1.4\nthis is not a pdf at all")
+    access, err = classify_pdf_access_with_error(bad)
+    assert access == PdfAccess.CANNOT_OPEN and err is not None
+    assert classify_pdf_access(bad) == PdfAccess.CANNOT_OPEN
+    r = optimise(str(bad), str(tmp_path / "o.pdf"), preset="good")
+    assert not r.success and r.kept_original
+    assert r.message.startswith("Could not open this file.")
+    assert "The original was not changed." in r.message
+    assert str(run_log.log_path()) in r.message
+    assert "step: opening the file" in _log_text()
+
+
+def test_cancel_is_not_logged_as_a_failure(synthetic_vector_pdf, tmp_path):
+    r = optimise(
+        str(synthetic_vector_pdf),
+        str(tmp_path / "o.pdf"),
+        preset="good",
+        cancel=lambda: True,
+    )
+    assert r.details.get("cancelled")
+    assert _log_text() == ""
+
+
+def test_log_keeps_to_its_size_cap(monkeypatch):
+    monkeypatch.setattr(run_log, "MAX_LOG_BYTES", 4000)
+    for i in range(30):
+        run_log.log_failure(f"step {i}", ValueError("x" * 200))
+    size = run_log.log_path().stat().st_size
+    assert size <= 4000 + 2500
+    assert "step 29" in _log_text()
+
+
+def test_log_failure_never_raises(monkeypatch, tmp_path):
+    blocker = tmp_path / "file-not-folder"
+    blocker.write_text("x")
+    monkeypatch.setenv("DPO_LOG_DIR", str(blocker / "sub"))
+    assert run_log.log_failure("anything", ValueError("x")) is None
+
+def test_error_mentioning_encryption_keeps_the_step_and_log_path():
+    exc = RuntimeError("While trying to update XMP metadata, an error occurred")
+    path = run_log.log_failure("preparing the finished file", exc)
+    assert path is not None
+    msg = user_message(exc)
+    assert msg.startswith("Could not optimise this file.")
+    assert "preparing the finished file" in msg
+    assert "password-protected" not in msg
+    assert str(path) in msg
+
+
+def test_password_wording_without_a_step_still_names_a_protected_file():
+    msg = user_message(RuntimeError("this file is encrypted"))
+    assert msg == "This PDF is password-protected, so it could not be opened."
+
+def test_log_redacts_the_user_profile_from_the_traceback(monkeypatch, tmp_path):
+    fake_home = tmp_path / "Users" / "ryan"
+    source = fake_home / "Documents" / "run.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("raise RuntimeError('failed at the output path')\n", encoding="utf-8")
+    monkeypatch.setenv("DPO_LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(Path, "home", lambda *a, **k: fake_home)
+    try:
+        exec(compile(source.read_text(encoding="utf-8"), str(source), "exec"), {})
+    except RuntimeError as exc:
+        path = run_log.log_failure("saving the finished file", exc, file_name="plans.pdf")
+    assert path is not None
+    text = path.read_text(encoding="utf-8")
+    token = "%USERPROFILE%" if sys.platform == "win32" else "~"
+    assert str(fake_home) not in text
+    assert token in text
+    assert f'File "{token}' in text
+    assert "failed at the output path" in text
+
+
+def test_log_does_not_follow_a_symlink(monkeypatch, tmp_path):
+    target = tmp_path / "secret.txt"
+    target.write_text("keep me", encoding="utf-8")
+    logdir = tmp_path / "logs"
+    logdir.mkdir()
+    link = logdir / run_log.LOG_FILE_NAME
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("cannot create a symlink here")
+    monkeypatch.setenv("DPO_LOG_DIR", str(logdir))
+    exc = RuntimeError("boom")
+    assert run_log.log_failure("saving the finished file", exc) is None
+    assert target.read_text(encoding="utf-8") == "keep me"
+    assert link.is_symlink()
+    assert getattr(exc, "dpo_step", None) == "saving the finished file"
+    msg = user_message(exc)
+    assert "saving the finished file" in msg
+    assert "password-protected" not in msg
+
+
+def test_log_trim_does_not_follow_a_symlink(monkeypatch, tmp_path):
+    target = tmp_path / "secret.txt"
+    payload = b"X" * 8000
+    target.write_bytes(payload)
+    logdir = tmp_path / "logs"
+    logdir.mkdir()
+    link = logdir / run_log.LOG_FILE_NAME
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("cannot create a symlink here")
+    monkeypatch.setattr(run_log, "MAX_LOG_BYTES", 100)
+    with pytest.raises(OSError):
+        run_log._trim(link)
+    assert target.read_bytes() == payload
+
+
+def test_new_log_file_is_only_for_the_current_user(monkeypatch, tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("POSIX file modes are not used on Windows")
+    monkeypatch.setenv("DPO_LOG_DIR", str(tmp_path / "logs"))
+    path = run_log.log_failure("starting the run", RuntimeError("x"))
+    assert path is not None
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600

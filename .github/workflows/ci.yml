@@ -1,0 +1,203 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main, "cursor/**"]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      # actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # actions/setup-python@v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-lock.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install -e .
+
+      - name: Unit tests (Rust extension missing; Python fallback)
+        run: python -m pytest -q
+
+      # Optional Rust speed-ups (dpo_rust). The app keeps its Python code as the fallback;
+      # CI builds the extension so the shipped x64 app includes it.
+      - name: Rust toolchain (pinned by rust/dpo_rust/rust-toolchain.toml)
+        shell: pwsh
+        working-directory: rust/dpo_rust
+        run: |
+          rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          cargo --version
+
+      - name: cargo deny (licences MIT/Apache/BSD only, advisories, sources)
+        shell: pwsh
+        working-directory: rust/dpo_rust
+        run: |
+          cargo install cargo-deny --version 0.22.3 --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo deny --locked check licenses bans sources advisories
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Rust unit tests
+        shell: pwsh
+        working-directory: rust/dpo_rust
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and install Rust extension (dpo_rust)
+        shell: pwsh
+        run: |
+          python -m pip install --require-hashes -r packaging/maturin-ci-requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m maturin build --release --locked -m rust/dpo_rust/Cargo.toml -o rust-wheels
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --no-index --find-links rust-wheels dpo_rust
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import dpo_rust; print('dpo_rust pieces:', dpo_rust.PIECES)"
+
+      - name: Collect licence files
+        run: python scripts/collect_licenses.py
+
+      - name: Licence scan
+        run: python scripts/licence_scan.py
+
+      - name: Unit tests (Rust pieces on; parity tests must run)
+        env:
+          DPO_REQUIRE_RUST: "1"
+        run: python -m pytest -q
+
+      - name: Unit tests (Python fallback only)
+        env:
+          DPO_RUST: "0"
+        run: python -m pytest -q
+
+      - name: PyInstaller build
+        run: python -m PyInstaller packaging/drawing_pdf_optimiser.spec --noconfirm
+
+      - name: Verify Rust extension is bundled
+        shell: pwsh
+        run: |
+          $pyd = Get-ChildItem -Recurse -Path dist/DrawingPDFOptimiser -Filter "dpo_rust*.pyd" | Select-Object -First 1
+          if (-not $pyd) { throw "dpo_rust .pyd missing from the bundle" }
+          Write-Host "bundled: $($pyd.FullName)"
+
+      - name: Frozen PDFium spawn smoke
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $env:DPO_FROZEN_SPAWN_SMOKE = "1"
+          $env:DPO_SMOKE_PDF = "$PWD/tests/fixtures/two_page_lines.pdf"
+          & "dist/DrawingPDFOptimiserSpawnSmoke/DrawingPDFOptimiserSpawnSmoke.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Frozen cadcomp Pool(1) spawn smoke
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $pdf = "$PWD/tests/fixtures/two_page_lines.pdf"
+          $exe = "dist/DrawingPDFOptimiserSpawnSmoke/DrawingPDFOptimiserSpawnSmoke.exe"
+          & $exe --dpo-cadcomp-pool-smoke --dpo-smoke-pdf=$pdf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Shipped windowed exe PDFium worker smoke
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $pdf = "$PWD/tests/fixtures/two_page_lines.pdf"
+          $evidence = Join-Path $env:TEMP "dpo-shipped-smoke-evidence.json"
+          Remove-Item -LiteralPath $evidence -ErrorAction SilentlyContinue
+          $env:DPO_SMOKE_FORCE_VISUAL_HELPERS = "2"
+          $exe = "dist/DrawingPDFOptimiser/DrawingPDFOptimiser.exe"
+          $args = @(
+            "--dpo-shipped-exe-smoke",
+            "--dpo-smoke-pdf=$pdf",
+            "--dpo-smoke-evidence=$evidence"
+          )
+          $p = Start-Process -FilePath $exe -ArgumentList $args -PassThru -WindowStyle Hidden
+          $deadline = (Get-Date).AddSeconds(120)
+          while ((Get-Date) -lt $deadline) {
+            if (Test-Path -LiteralPath $evidence) { break }
+            if ($p.HasExited) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if ($p.HasExited -eq $false) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          }
+          if (-not (Test-Path -LiteralPath $evidence)) { throw "Missing smoke evidence file" }
+          $j = Get-Content -LiteralPath $evidence -Raw | ConvertFrom-Json
+          if (-not $j.ok) {
+            throw "Smoke evidence not ok: parent=$($j.parent_pid) worker=$($j.worker_pid) render=$($j.render_ok) jobs_ok=$($j.jobs_ok) cadcomp_ok=$($j.cadcomp_ok) cadcomp_pool_smoke=$($j.cadcomp_pool_smoke) cadcomp_workers=$($j.cadcomp_workers) cadcomp_pool_err=$($j.cadcomp_pool_err)"
+          }
+          if ($j.worker_pid -eq $j.parent_pid) {
+            throw "Worker pid must differ from parent (got $($j.parent_pid))"
+          }
+          Write-Host "visual_parallel_smoke=$($j.visual_parallel_smoke)"
+          Write-Host "visual_helper_pids=$($j.visual_helper_pids -join ',')"
+          $alive = @($j.visual_helper_pids_alive_after_pool)
+          Write-Host "visual_helper_pids_alive_after_pool=$($alive -join ',')"
+          if ($j.visual_parallel_smoke -ne $true) {
+            throw "Shipped smoke must run parallel visual pool (visual_parallel_smoke=false)"
+          }
+          if ($j.visual_helper_pids.Count -lt 2) {
+            throw "Parallel visual check must use 2+ helper PIDs (got $($j.visual_helper_pids -join ','))"
+          }
+          if ($alive.Count -gt 0) {
+            throw "Visual helpers must exit after pool close (still alive: $($alive -join ','))"
+          }
+          if ($j.jobs_ok -lt 2 -or $j.worker_job_count -lt 2) {
+            throw "Long-lived worker must serve multiple jobs (jobs_ok=$($j.jobs_ok) count=$($j.worker_job_count))"
+          }
+          if (-not $j.cadcomp_ok) {
+            throw "Cadcomp smoke failed (cadcomp_ok=$($j.cadcomp_ok))"
+          }
+          if ($j.cadcomp_workers -lt 1 -and -not $j.cadcomp_pool_smoke) {
+            throw "Cadcomp pool smoke failed (workers=$($j.cadcomp_workers) pool=$($j.cadcomp_pool_smoke))"
+          }
+
+      - name: Frozen locked-PDF optimise smoke
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $locked = Join-Path $env:TEMP "dpo-ci-locked-smoke.pdf"
+          $out = Join-Path $env:TEMP "dpo-ci-locked-smoke-out.pdf"
+          Remove-Item -LiteralPath $out -ErrorAction SilentlyContinue
+          python scripts/ci_make_locked_smoke_pdf.py $locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = "dist/DrawingPDFOptimiserSpawnSmoke/DrawingPDFOptimiserSpawnSmoke.exe"
+          & $exe --dpo-frozen-optimise-smoke --dpo-smoke-pdf=$locked --dpo-smoke-out=$out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $out)) { throw "Missing optimised output from frozen smoke" }
+          $inSize = (Get-Item -LiteralPath $locked).Length
+          $outSize = (Get-Item -LiteralPath $out).Length
+          if ($outSize -gt $inSize) { throw "Frozen smoke output grew ($outSize vs $inSize bytes)" }
+
+      - name: Verify bundled licence files
+        shell: pwsh
+        run: |
+          $lic = "dist/DrawingPDFOptimiser/licenses"
+          if (-not (Test-Path $lic)) { $lic = "dist/DrawingPDFOptimiser/_internal/licenses" }
+          if (-not (Test-Path $lic)) { throw "Missing bundled licenses folder" }
+          $notices = "dist/DrawingPDFOptimiser/THIRD-PARTY-NOTICES.md"
+          if (-not (Test-Path $notices)) { $notices = "dist/DrawingPDFOptimiser/_internal/THIRD-PARTY-NOTICES.md" }
+          if (-not (Test-Path $notices)) { throw "Missing THIRD-PARTY-NOTICES.md in bundle" }
+
+      - name: Upload exe artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: DrawingPDFOptimiser-windows
+          path: dist/DrawingPDFOptimiser/

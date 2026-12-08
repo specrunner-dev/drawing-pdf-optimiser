@@ -1,0 +1,84 @@
+# Drawing PDF Optimiser
+
+A free, open-source Windows app that shrinks architectural drawing-set PDFs on your own PC. Nothing is uploaded, and no account is required.
+
+Made by [SpecRunner](https://specrunner.co.nz). Publisher: SpecRunner Limited.
+
+## Presets
+
+| Preset | What it does |
+|--------|----------------|
+| **Good** | Lossless tidy-up of vector linework, and compression. Images are left as they are. |
+| **Better** | Good plus a 0.01 mm grid snap, simpler dashed lines, and images above 375 ppi reduced to 300 ppi, including images that use masks. |
+| **Best** | Good plus a 0.02 mm grid snap, images above 250 ppi reduced to 200 ppi (JPEG quality 85), and unused flat masks removed when it is safe to do so. |
+
+In the desktop app the result is saved as `name-optimised.pdf` in your save folder, which starts as `Documents\Drawing PDF Optimiser\Optimised` and can be changed. The command line saves it next to the original. The original file is never overwritten. If a file with the same name is already in the save folder, the desktop app asks whether to overwrite it, keep both (the new one is named `name-optimised (2).pdf`) or cancel. If the same-named file is the original, the app automatically names the copy `name-optimised (2).pdf` rather than asking. The command line never overwrites existing files. If the result is not smaller, the original is kept. When checks are on, if the new file does not check out as a whole, the original is kept. When checks are on, if a page looks too different, or its text does not match, that page is left as the original in the new file, and the app lists those page numbers. If linework on a page cannot be processed, that linework is left as it is, and the app reports how many pages were skipped this way.
+
+If a PDF needs a password to open, the app skips it and leaves the file unchanged. If a PDF is encrypted but does not need a password to open, the desktop app asks whether to continue for that file. The command line skips those files. If you skip, the original is not changed. If you continue, a new optimised file is written and the original is not changed. The new file keeps the same permission settings and is saved with AES-256 encryption.
+
+When checks are on, for sets of 24 pages or fewer, every page is checked against the original. For larger sets, a sample of pages is checked.
+
+On two measured test sets, Good saved about 38% on one set, and Best saved about 23.8% on another. These are examples only. Your results will vary.
+
+## How to use
+
+1. Open Drawing PDF Optimiser.
+2. Choose a preset: Good, Better or Best.
+3. Drag one PDF onto the window, or click **Open PDF...** and choose a file.
+4. Check the save folder, and click **Change...** if you want a different one. **Reset to default folder** takes you back to `Documents\Drawing PDF Optimiser\Optimised`. The app remembers your choice. The save folder can be a folder on this computer or a network folder, including a UNC path such as `\\server\share\folder`.
+5. Click **Optimise**.
+
+A progress bar shows the current step, including progress while linework is compressed. Next to it the app shows "Estimating" for the first few pages, then "About N min left" or "Less than 1 min left". This is a guide only. Click **Cancel** to stop. The original is left unchanged, and no output file is written.
+
+**Skip checks (faster)** is off by default. Checks compare the optimised file with the original and look for problems. If you switch them off, the file is saved without them, so look over the optimised PDF before you use it. The app reminds you in the result.
+
+The app keeps a running total of the measured size reduction from each completed run (the original file size minus the new file size), shown in MB, then in GB once the total passes 1,000 MB, with a **Reset** button. Running the same file again adds that run's reduction again. The total and your save folder are stored in a small settings file on your computer. Nothing is sent anywhere.
+
+## Quick start (developers)
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements-lock.txt
+pip install -e ".[dev]"
+python scripts/collect_licenses.py
+python -m drawing_pdf_optimiser.gui
+```
+
+Command line:
+
+```bash
+python -m drawing_pdf_optimiser -p better plans.pdf
+```
+
+Library:
+
+```python
+from drawing_pdf_optimiser import optimise
+result = optimise("plans.pdf", preset="better")
+print(result.fallback_pages)
+```
+
+## Build the Windows app
+
+```bash
+python scripts/collect_licenses.py
+pyinstaller packaging/drawing_pdf_optimiser.spec --noconfirm
+```
+
+Output: `dist/DrawingPDFOptimiser/DrawingPDFOptimiser.exe`. The PyInstaller output is unsigned and is not intended for public distribution until it is Store-signed or otherwise code-signed. See [docs/MSIX.md](docs/MSIX.md) for Microsoft Store MSIX layout notes. See [docs/export-cryptography.md](docs/export-cryptography.md) for the cryptography disclosure note.
+
+## Tests
+
+```bash
+pytest -q
+python scripts/licence_scan.py
+```
+
+Public claims are mapped to evidence in [docs/claims-evidence.md](docs/claims-evidence.md). Provenance records for bundled third-party binaries are in [docs/dependency-provenance.md](docs/dependency-provenance.md).
+
+Optional public benchmarks: see [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Download with `python scripts/download_benchmarks.py`, then `python scripts/run_acceptance.py`.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

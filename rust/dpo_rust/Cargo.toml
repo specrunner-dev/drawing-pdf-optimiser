@@ -1,0 +1,23 @@
+[package]
+name = "dpo_rust"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Optional Rust speed-ups for Drawing PDF Optimiser (Python fallback always kept)"
+
+[lib]
+name = "dpo_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+blake2 = "0.10"
+crc32fast = "1.4"
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# Keep unwinding: a Rust panic becomes a Python exception and the caller falls back to Python.
+panic = "unwind"
