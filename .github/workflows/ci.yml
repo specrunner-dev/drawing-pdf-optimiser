@@ -3,14 +3,101 @@ name: CI
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' }}
+
 on:
-  push:
-    branches: [main, "cursor/**"]
   pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags:
+      - "**"
 
 jobs:
-  test-and-build:
+  test:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      # actions/setup-python@v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Tk / virtual display (GUI tests)
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-lock.txt
+          python -m pip install -e .
+
+      - name: Unit tests (Rust extension missing; Python fallback)
+        run: xvfb-run -a python -m pytest -q
+
+      # Optional Rust speed-ups (dpo_rust). The app keeps its Python code as the fallback;
+      # CI builds the extension so the shipped x64 app includes it.
+      - name: Rust toolchain (pinned by rust/dpo_rust/rust-toolchain.toml)
+        working-directory: rust/dpo_rust
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: cargo deny (licences MIT/Apache/BSD only, advisories, sources)
+        working-directory: rust/dpo_rust
+        run: |
+          cargo install cargo-deny --version 0.22.3 --locked
+          cargo deny --locked check licenses bans sources advisories
+
+      - name: Rust unit tests
+        working-directory: rust/dpo_rust
+        run: cargo test --locked
+
+      - name: Build and install Rust extension (dpo_rust)
+        run: |
+          python -m pip install --require-hashes -r packaging/maturin-ci-requirements.txt
+          python -m maturin build --release --locked -m rust/dpo_rust/Cargo.toml -o rust-wheels
+          python -m pip install --no-index --find-links rust-wheels dpo_rust
+          python -c "import dpo_rust; print('dpo_rust pieces:', dpo_rust.PIECES)"
+
+      - name: Collect licence files
+        run: python scripts/collect_licenses.py
+
+      - name: Licence scan
+        run: python scripts/licence_scan.py
+
+      - name: Unit tests (Rust pieces on; parity tests must run)
+        env:
+          DPO_REQUIRE_RUST: "1"
+        run: xvfb-run -a python -m pytest -q
+
+      - name: Unit tests (Python fallback only)
+        env:
+          DPO_RUST: "0"
+        run: xvfb-run -a python -m pytest -q
+
+  windows-build:
+    needs: test
     runs-on: windows-latest
+    if: >-
+      always() &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped') &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'push' ||
+        (
+          github.event_name == 'pull_request' &&
+          contains(github.event.pull_request.labels.*.name, 'windows-build')
+        )
+      )
     steps:
       # actions/checkout@v5
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -28,11 +115,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install -e .
 
-      - name: Unit tests (Rust extension missing; Python fallback)
-        run: python -m pytest -q
-
-      # Optional Rust speed-ups (dpo_rust). The app keeps its Python code as the fallback;
-      # CI builds the extension so the shipped x64 app includes it.
       - name: Rust toolchain (pinned by rust/dpo_rust/rust-toolchain.toml)
         shell: pwsh
         working-directory: rust/dpo_rust
@@ -41,22 +123,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc --version
           cargo --version
-
-      - name: cargo deny (licences MIT/Apache/BSD only, advisories, sources)
-        shell: pwsh
-        working-directory: rust/dpo_rust
-        run: |
-          cargo install cargo-deny --version 0.22.3 --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo deny --locked check licenses bans sources advisories
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Rust unit tests
-        shell: pwsh
-        working-directory: rust/dpo_rust
-        run: |
-          cargo test --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build and install Rust extension (dpo_rust)
         shell: pwsh
@@ -71,19 +137,6 @@ jobs:
 
       - name: Collect licence files
         run: python scripts/collect_licenses.py
-
-      - name: Licence scan
-        run: python scripts/licence_scan.py
-
-      - name: Unit tests (Rust pieces on; parity tests must run)
-        env:
-          DPO_REQUIRE_RUST: "1"
-        run: python -m pytest -q
-
-      - name: Unit tests (Python fallback only)
-        env:
-          DPO_RUST: "0"
-        run: python -m pytest -q
 
       - name: PyInstaller build
         run: python -m PyInstaller packaging/drawing_pdf_optimiser.spec --noconfirm
@@ -196,8 +249,11 @@ jobs:
           if (-not (Test-Path $notices)) { throw "Missing THIRD-PARTY-NOTICES.md in bundle" }
 
       - name: Upload exe artifact
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: >-
+          (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))) ||
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: DrawingPDFOptimiser-windows
           path: dist/DrawingPDFOptimiser/
+          retention-days: 30
