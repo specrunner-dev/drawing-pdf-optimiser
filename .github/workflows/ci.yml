@@ -117,9 +117,13 @@ jobs:
         timeout-minutes: 5
         shell: pwsh
         run: |
+          Write-Host "Runner image: $env:ImageOS"
+          Write-Host "NUMBER_OF_PROCESSORS=$env:NUMBER_OF_PROCESSORS"
+          $progress = Join-Path $env:TEMP "dpo-shipped-smoke-evidence-progress.jsonl"
           $pdf = "$PWD/tests/fixtures/two_page_lines.pdf"
           $evidence = Join-Path $env:TEMP "dpo-shipped-smoke-evidence.json"
           Remove-Item -LiteralPath $evidence -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $progress -ErrorAction SilentlyContinue
           $env:DPO_SMOKE_FORCE_VISUAL_HELPERS = "2"
           $exe = "dist/DrawingPDFOptimiser/DrawingPDFOptimiser.exe"
           $args = @(
@@ -134,8 +138,16 @@ jobs:
             if ($p.HasExited) { break }
             Start-Sleep -Milliseconds 500
           }
+          $killed = $false
           if ($p.HasExited -eq $false) {
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            $killed = $true
+          }
+          try { $p.WaitForExit(5000) } catch { }
+          Write-Host "Shipped smoke pid=$($p.Id) HasExited=$($p.HasExited) killed=$killed ExitCode=$($p.ExitCode)"
+          if (Test-Path -LiteralPath $progress) {
+            Write-Host "--- smoke progress ---"
+            Get-Content -LiteralPath $progress
           }
           if (-not (Test-Path -LiteralPath $evidence)) { throw "Missing smoke evidence file" }
           $j = Get-Content -LiteralPath $evidence -Raw | ConvertFrom-Json
@@ -167,6 +179,34 @@ jobs:
           if ($j.cadcomp_workers -lt 1 -and -not $j.cadcomp_pool_smoke) {
             throw "Cadcomp pool smoke failed (workers=$($j.cadcomp_workers) pool=$($j.cadcomp_pool_smoke))"
           }
+
+      - name: Upload shipped exe smoke diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shipped-smoke-diagnostics
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/dpo-shipped-smoke-evidence.json
+            ${{ runner.temp }}/dpo-shipped-smoke-evidence-progress.jsonl
+
+      - name: Upload app log after shipped smoke failure
+        if: failure()
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:LOCALAPPDATA "Drawing PDF Optimiser\Logs\drawing-pdf-optimiser.log"
+          if (Test-Path -LiteralPath $log) {
+            $dest = Join-Path $env:RUNNER_TEMP "dpo-app-log-shipped-smoke.log"
+            Copy-Item -LiteralPath $log -Destination $dest -Force
+          }
+
+      - name: Upload app log artifact (shipped smoke)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shipped-smoke-app-log
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/dpo-app-log-shipped-smoke.log
 
       - name: Frozen locked-PDF optimise smoke
         timeout-minutes: 10
