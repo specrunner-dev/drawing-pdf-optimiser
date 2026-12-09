@@ -27,6 +27,23 @@ def main() -> int:
             meta["pdf:PDFVersion"] = "1.4"
         pdf.save(plain, min_version="1.4")
     with pikepdf.open(plain) as pdf:
+        if pdf.pages:
+            page = pdf.pages[0]
+            head = pdf.make_stream(b"q\n")
+            tail = pdf.make_stream(b"Q\n")
+            existing = page.obj.get("/Contents", None)
+            if existing is None:
+                streams: list = [head, tail]
+            elif isinstance(existing, pikepdf.Array):
+                streams = [head, *list(existing), tail]
+            else:
+                streams = [head, existing, tail]
+            page.obj.Contents = pikepdf.Array(streams)
+            page.obj.Resources = pikepdf.Dictionary(
+                {
+                    "/ProcSet": pikepdf.Array([pikepdf.Name.PDF]),
+                }
+            )
         pdf.save(
             out,
             encryption=pikepdf.Encryption(

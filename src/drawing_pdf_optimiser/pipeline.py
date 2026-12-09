@@ -23,6 +23,7 @@ from .pdf_access import (
 from .errors import (
     OptimiseCancelled,
     PROTECTED_ORIGINAL_MESSAGE,
+    SKIPPED_LOCKED_PDF_MESSAGE,
     user_message,
     while_step_message,
 )
@@ -206,9 +207,7 @@ def optimise(
                 bytes_out=None,
                 percent_saved=None,
                 seconds=time.monotonic() - t0,
-                message=(
-                    "This PDF is encrypted. The original was not changed."
-                ),
+                message=SKIPPED_LOCKED_PDF_MESSAGE,
                 verify_ok=False,
                 failure_step="opening the file",
                 details={},
