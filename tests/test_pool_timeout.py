@@ -229,6 +229,127 @@ def test_pool_apply_long_running_pages_no_spawn_stall(monkeypatch):
     assert t["v"] < page_duration + 2.0
 
 
+def test_pool_apply_unstarted_task_stalls_after_other_pages_finish(monkeypatch):
+    """4 pages / 2 workers: one never marks started after others have (security repro)."""
+    t = {"v": 0.0}
+    workers = 2
+    stall_limit = 3.0
+    page_timeout = 5.0
+    zombie_pi = 1
+    n_pages = 4
+    monkeypatch.setattr(cadcomp_mod, "_POOL_SPAWN_STALL_S", stall_limit)
+    monkeypatch.setattr(cadcomp_mod.time, "monotonic", lambda: t["v"])
+
+    job_starts = Array("d", [cadcomp_mod._JOB_START_UNSET] * n_pages)
+    queued: list = []
+    active: list = []
+    results: dict = {}
+
+    class _AR:
+        def __init__(self, pi: int) -> None:
+            self.pi = pi
+            self._ready = False
+
+        def ready(self) -> bool:
+            return self._ready
+
+        def get(self, timeout: float = 0):
+            return results[self.pi]
+
+    def _tick(dt: float) -> None:
+        t["v"] += dt
+        still_active = []
+        for finish_at, ar, pi in active:
+            if pi == zombie_pi:
+                still_active.append((finish_at, ar, pi))
+                continue
+            if t["v"] >= finish_at:
+                ar._ready = True
+                results[pi] = (pi, f"done-{pi}")
+                job_starts[pi] = cadcomp_mod._JOB_START_UNSET
+            else:
+                still_active.append((finish_at, ar, pi))
+        active[:] = still_active
+        while len(active) < workers and queued:
+            ar, pi = queued.pop(0)
+            if pi != zombie_pi:
+                job_starts[pi] = t["v"]
+                active.append((t["v"] + 0.2, ar, pi))
+            else:
+                active.append((t["v"] + 9999.0, ar, pi))
+
+    def _sleep(delta: float) -> None:
+        _tick(delta)
+
+    monkeypatch.setattr(cadcomp_mod.time, "sleep", _sleep)
+
+    class _Pool:
+        def apply_async(self, func, args):
+            pi = args[0][2]
+            ar = _AR(pi)
+            queued.append((ar, pi))
+            _tick(0)
+            return ar
+
+    tasks = [("src", {}, i) for i in range(n_pages)]
+    with pytest.raises(CadcompPoolSpawnStall) as exc:
+        list(
+            cadcomp_mod._pool_apply_all(
+                _Pool(),
+                None,
+                tasks,
+                timeout_s=page_timeout,
+                page_timeouts=[page_timeout] * n_pages,
+                job_starts=job_starts,
+                cancel=None,
+                on_each_complete=None,
+            )
+        )
+    assert "had not started" in str(exc.value).lower()
+    assert t["v"] < 45.0
+
+
+def test_pool_apply_dead_worker_stalls(monkeypatch):
+    t = {"v": 0.0}
+    monkeypatch.setattr(cadcomp_mod.time, "monotonic", lambda: t["v"])
+    monkeypatch.setattr(cadcomp_mod.time, "sleep", lambda dt: t.__setitem__("v", t["v"] + dt))
+
+    job_starts = Array("d", [cadcomp_mod._JOB_START_UNSET])
+
+    class _DeadProc:
+        def is_alive(self) -> bool:
+            return False
+
+    class _AR:
+        def ready(self) -> bool:
+            return False
+
+        def get(self, timeout: float = 0):
+            return (0, [])
+
+    class _Pool:
+        _pool = [_DeadProc()]
+
+        def apply_async(self, func, args):
+            job_starts[0] = t["v"]
+            return _AR()
+
+    with pytest.raises(CadcompPoolSpawnStall) as exc:
+        list(
+            cadcomp_mod._pool_apply_all(
+                _Pool(),
+                None,
+                [("src", {}, 0)],
+                timeout_s=50.0,
+                page_timeouts=[50.0],
+                job_starts=job_starts,
+                cancel=None,
+                on_each_complete=None,
+            )
+        )
+    assert "exited unexpectedly" in str(exc.value).lower()
+
+
 def test_cadcomp_pool_stall_falls_back_in_process(
     monkeypatch, synthetic_vector_pdf, tmp_path
 ):
