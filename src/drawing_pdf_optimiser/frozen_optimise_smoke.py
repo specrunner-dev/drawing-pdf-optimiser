@@ -129,6 +129,7 @@ def run_frozen_optimise_smoke() -> None:
             os._exit(1)
 
     print(
-        f"{name}: ok version={__version__} {size_in} -> {size_out} bytes encrypted"
+        f"{name}: ok version={__version__} {size_in} -> {size_out} bytes encrypted",
+        flush=True,
     )
     os._exit(0)

@@ -303,12 +303,24 @@ jobs:
           $expectedVer = python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = "dist/DrawingPDFOptimiserSpawnSmoke/DrawingPDFOptimiserSpawnSmoke.exe"
-          $smokeOut = & $exe --dpo-frozen-optimise-smoke --dpo-smoke-pdf=$locked --dpo-smoke-out=$out 2>&1
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host $smokeOut
-            exit $LASTEXITCODE
+          $stdoutLog = Join-Path $env:TEMP "dpo-frozen-smoke-stdout.txt"
+          $stderrLog = Join-Path $env:TEMP "dpo-frozen-smoke-stderr.txt"
+          Remove-Item -LiteralPath $stdoutLog, $stderrLog -ErrorAction SilentlyContinue
+          $argList = @(
+            "--dpo-frozen-optimise-smoke",
+            "--dpo-smoke-pdf=$locked",
+            "--dpo-smoke-out=$out"
+          )
+          $proc = Start-Process -FilePath $exe -ArgumentList $argList -Wait -PassThru -NoNewWindow `
+            -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+          $stdoutText = if (Test-Path -LiteralPath $stdoutLog) { Get-Content -LiteralPath $stdoutLog -Raw } else { "" }
+          $stderrText = if (Test-Path -LiteralPath $stderrLog) { Get-Content -LiteralPath $stderrLog -Raw } else { "" }
+          if ($proc.ExitCode -ne 0) {
+            Write-Host $stdoutText
+            Write-Host $stderrText
+            exit $proc.ExitCode
           }
-          $smokeText = ($smokeOut | Out-String).Trim()
+          $smokeText = ("$stdoutText$stderrText").Trim()
           Write-Host $smokeText
           if ($smokeText -notmatch "version=$([regex]::Escape($expectedVer))") {
             throw "Frozen smoke version mismatch (expected version=$expectedVer in: $smokeText)"
