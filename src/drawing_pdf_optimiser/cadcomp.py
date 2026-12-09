@@ -629,6 +629,47 @@ def _task_page_timeout_s(
 _POOL_SPAWN_STALL_S = 90.0
 
 
+def _pool_has_dead_worker(pool) -> bool:
+    procs = getattr(pool, "_pool", None)
+    if not procs:
+        return False
+    try:
+        return any(not p.is_alive() for p in procs)
+    except Exception:
+        return False
+
+
+def _pending_page_index(task: tuple) -> int | None:
+    if len(task) < 3:
+        return None
+    pi = task[2]
+    return pi if isinstance(pi, int) else None
+
+
+def _pending_has_unstarted(pending: dict, job_starts) -> bool:
+    if job_starts is None:
+        return False
+    for task in pending.values():
+        pi = _pending_page_index(task)
+        if pi is None:
+            continue
+        if _job_start_read(job_starts, pi) is None:
+            return True
+    return False
+
+
+def _pending_has_started_in_flight(pending: dict, job_starts) -> bool:
+    if job_starts is None:
+        return False
+    for task in pending.values():
+        pi = _pending_page_index(task)
+        if pi is None and len(task) >= 3:
+            continue
+        if pi is not None and _job_start_read(job_starts, pi) is not None:
+            return True
+    return False
+
+
 def _pool_apply_all(
     pool,
     func,
@@ -649,6 +690,7 @@ def _pool_apply_all(
         ar = pool.apply_async(func, (task,))
         pending[ar] = task
     pool_started_at = time.monotonic()
+    last_progress_at = pool_started_at
     spawn_started = False
 
     while pending:
@@ -665,6 +707,7 @@ def _pool_apply_all(
                 del pending[ar]
                 if job_starts is not None and len(task) >= 3:
                     _job_start_clear(job_starts, task[2])
+                last_progress_at = time.monotonic()
                 if on_each_complete is not None:
                     on_each_complete()
                 progressed = True
@@ -692,6 +735,23 @@ def _pool_apply_all(
                     "Parallel linework pool workers failed to start within "
                     f"{stall_s:.0f} s (limit {_POOL_SPAWN_STALL_S:.0f} s)."
                 )
+        if pending and spawn_started:
+            if _pool_has_dead_worker(pool):
+                _terminate_cadcomp_pool(pool)
+                raise CadcompPoolSpawnStall(
+                    "A parallel linework worker process exited unexpectedly."
+                )
+            has_unstarted = _pending_has_unstarted(pending, job_starts)
+            in_flight = _pending_has_started_in_flight(pending, job_starts)
+            if has_unstarted and not in_flight:
+                idle_s = time.monotonic() - last_progress_at
+                if idle_s > _POOL_SPAWN_STALL_S:
+                    _terminate_cadcomp_pool(pool)
+                    raise CadcompPoolSpawnStall(
+                        "Parallel pool made no completion progress for "
+                        f"{idle_s:.0f} s while one or more pages had not started "
+                        f"(limit {_POOL_SPAWN_STALL_S:.0f} s)."
+                    )
         if pending and not progressed:
             time.sleep(0.05)
 
