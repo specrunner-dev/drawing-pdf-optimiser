@@ -128,5 +128,7 @@ def run_frozen_optimise_smoke() -> None:
             print("Output no longer blocks editing", file=sys.stderr)
             os._exit(1)
 
-    print(f"{name}: ok {size_in} -> {size_out} bytes encrypted")
+    print(
+        f"{name}: ok version={__version__} {size_in} -> {size_out} bytes encrypted"
+    )
     os._exit(0)
