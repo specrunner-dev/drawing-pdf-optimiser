@@ -20,6 +20,8 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/rust/dpo_rust/target
     steps:
       # actions/checkout@v5
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -50,10 +52,19 @@ jobs:
           rustc --version
           cargo --version
 
+      # Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust/dpo_rust -> target
+          cache-bin: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: cargo deny (licences MIT/Apache/BSD only, advisories, sources)
         working-directory: rust/dpo_rust
         run: |
-          cargo install cargo-deny --version 0.22.3 --locked
+          if ! cargo deny --version 2>/dev/null | grep -qF 'cargo-deny 0.22.3'; then
+            cargo install cargo-deny --version 0.22.3 --locked
+          fi
           cargo deny --locked check licenses bans sources advisories
 
       - name: Rust unit tests
@@ -86,6 +97,8 @@ jobs:
   windows-build:
     needs: test
     runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/rust/dpo_rust/target
     if: >-
       always() &&
       (needs.test.result == 'success' || needs.test.result == 'skipped') &&
@@ -122,6 +135,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc --version
           cargo --version
+
+      # Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust/dpo_rust -> target
+          cache-bin: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and install Rust extension (dpo_rust)
         shell: pwsh
