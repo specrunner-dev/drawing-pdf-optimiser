@@ -1,4 +1,4 @@
-# Third-party notices: Drawing PDF Optimiser 1.0.0
+# Third-party notices: Drawing PDF Optimiser 1.1.0b1
 
 Copyright (c) 2026 SpecRunner Limited. Drawing PDF Optimiser is MIT-licensed (see LICENSE).
 It includes the components below, each under its own licence. Full licence texts are in the

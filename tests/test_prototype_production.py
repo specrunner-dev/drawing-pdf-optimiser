@@ -231,7 +231,8 @@ def test_locked_pdf_skipped_by_default(tmp_path):
     out = tmp_path / "locked-optimised.pdf"
     r = optimise(str(path), str(out), preset="good")
     assert not r.success
-    assert "This PDF is encrypted" in r.message
+    assert "Skipped." in r.message
+    assert "locked for editing" in r.message
     assert not out.exists()
 
 

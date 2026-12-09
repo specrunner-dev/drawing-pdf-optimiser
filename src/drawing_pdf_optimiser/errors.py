@@ -23,6 +23,10 @@ PROTECTED_ORIGINAL_MESSAGE = (
     "original. The original was not changed."
 )
 
+SKIPPED_LOCKED_PDF_MESSAGE = (
+    "Skipped. This PDF is locked for editing. The original was not changed."
+)
+
 
 def user_message(exc: BaseException) -> str:
     from .content_limits import PageContentTooLarge
@@ -94,7 +98,7 @@ _PRE_RUN_REASON_PREFIXES: tuple[str, ...] = (
     "Could not open this file.",
     "This PDF needs a password",
     "This PDF is password-protected",
-    "This PDF is encrypted.",
+    "Skipped. This PDF is locked for editing.",
     "The optimised copy cannot",
     "A file called",
     "Could not replace",

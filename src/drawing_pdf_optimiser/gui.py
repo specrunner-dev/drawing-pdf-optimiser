@@ -278,6 +278,31 @@ class _HistoryRow:
     skipped_checks: bool = False
 
 
+def _input_file_size_bytes(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def find_waiting_row_iid(row_meta: dict[str, _HistoryRow]) -> str | None:
+    """Row iid for a PDF chosen but not yet optimised (Status Ready)."""
+    for iid, meta in row_meta.items():
+        if meta.status == "Ready":
+            return iid
+    return None
+
+
+def optimise_row_reuse_iid(row_meta: dict[str, _HistoryRow], in_path: str) -> str | None:
+    """If a waiting row is for this input path, return its iid so the run updates it in place."""
+    waiting = find_waiting_row_iid(row_meta)
+    if waiting is None:
+        return None
+    if row_meta[waiting].in_path == in_path:
+        return waiting
+    return None
+
+
 class OptimiserFrame(ttk.Frame):
     def __init__(self, master: tk.Misc, settings: Settings | None = None) -> None:
         super().__init__(master)
@@ -582,6 +607,14 @@ class OptimiserFrame(ttk.Frame):
 
         details_row = ttk.Frame(body, style="Card.TFrame")
         details_row.pack(fill=tk.X, pady=(4, 0))
+        self.btn_clear_list = ttk.Button(
+            details_row,
+            text="Clear list",
+            style="Text.TButton",
+            command=self._clear_result_list,
+            state=tk.DISABLED,
+        )
+        self.btn_clear_list.pack(side=tk.LEFT)
         self._details_link = tk.Label(
             details_row,
             text="Details",
@@ -633,6 +666,23 @@ class OptimiserFrame(ttk.Frame):
         else:
             self._table_wrap.pack_forget()
             self._empty_frame.pack(fill=tk.BOTH, expand=True)
+        self._refresh_clear_list_button()
+
+    def _refresh_clear_list_button(self) -> None:
+        has_rows = bool(self.tree.get_children())
+        state = tk.NORMAL if has_rows and not self._busy else tk.DISABLED
+        self.btn_clear_list.configure(state=state)
+
+    def _clear_result_list(self) -> None:
+        if self._busy:
+            return
+        for iid in list(self.tree.get_children()):
+            self.tree.delete(iid)
+        self._row_meta.clear()
+        self._queue.clear()
+        self._active_row_iid = None
+        self._refresh_card_mode()
+        self._refresh_optimize_button()
 
     def _build_footer(self, parent: ttk.Frame) -> None:
         foot = ttk.Frame(parent)
@@ -947,6 +997,7 @@ class OptimiserFrame(ttk.Frame):
             self._log_line(f"Replaced waiting file with {name}.")
         else:
             self._log_line(f"Ready: {name}.")
+        self._upsert_waiting_row(path)
         if from_drop and self.auto_opt_var.get():
             self._run_queue()
 
@@ -1075,6 +1126,57 @@ class OptimiserFrame(ttk.Frame):
             self.progress_eta.configure(text=eta)
             self.card_status_var.set(f"Optimising {pct:.0f}%")
 
+    def _upsert_waiting_row(self, path: str) -> str:
+        """Show or update the single Ready row for a PDF waiting to be optimised."""
+        size_b = _input_file_size_bytes(path)
+        orig = _fmt_size_mb(size_b) if size_b else ""
+        display = _truncate_middle(Path(path).name, 40)
+        waiting = find_waiting_row_iid(self._row_meta)
+        if waiting is not None:
+            meta = self._row_meta[waiting]
+            meta.in_path = path
+            meta.out_path = None
+            meta.status = "Ready"
+            meta.status_detail = ""
+            meta.original_mb = orig
+            meta.optimised_mb = ""
+            meta.saved_pct = ""
+            meta.time_s = ""
+            meta.skipped_checks = False
+            self._update_row(waiting)
+            iid = waiting
+        else:
+            iid = self.tree.insert(
+                "",
+                0,
+                values=("Ready", display, orig, "", "", "", "Open"),
+            )
+            self._row_meta[iid] = _HistoryRow(
+                iid=iid,
+                in_path=path,
+                status="Ready",
+                original_mb=orig,
+            )
+        self.tree.selection_set(iid)
+        self.tree.see(iid)
+        self._refresh_card_mode()
+        return iid
+
+    def _begin_optimise_row(self, path: str) -> str:
+        """Start showing progress on the waiting row for this file, or insert a new row."""
+        reuse = optimise_row_reuse_iid(self._row_meta, path)
+        if reuse is not None:
+            meta = self._row_meta[reuse]
+            meta.status = "Optimising"
+            meta.status_detail = ""
+            self._update_row(reuse, status="Optimising 0%")
+            iid = reuse
+        else:
+            iid = self._new_run_row(path)
+        self._active_row_iid = iid
+        self._refresh_card_mode()
+        return iid
+
     def _new_run_row(self, path: str) -> str:
         name = Path(path).name
         display = _truncate_middle(name, 40)
@@ -1151,6 +1253,7 @@ class OptimiserFrame(ttk.Frame):
         self._cancel.clear()
         self.btn_cancel.configure(state=tk.NORMAL)
         self.btn_optimise.configure(state=tk.DISABLED)
+        self._refresh_clear_list_button()
         preset = self.preset_var.get()
         skip_checks = bool(self.skip_checks_var.get())
         out_dir = self._output_dir()
@@ -1174,7 +1277,7 @@ class OptimiserFrame(ttk.Frame):
                 row_iid_queue: queue.Queue[str] = queue.Queue(maxsize=1)
 
                 def start_row(p=path) -> None:
-                    iid = self._new_run_row(p)
+                    iid = self._begin_optimise_row(p)
                     row_iid_queue.put(iid)
                     self._reset_progress()
 
@@ -1300,6 +1403,7 @@ class OptimiserFrame(ttk.Frame):
         self._busy = False
         self.btn_cancel.configure(state=tk.DISABLED)
         self._refresh_optimize_button()
+        self._refresh_clear_list_button()
         self.card_status_var.set("")
         self._active_row_iid = None
 
