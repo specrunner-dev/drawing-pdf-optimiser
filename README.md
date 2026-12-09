@@ -75,9 +75,21 @@ pytest -q
 python scripts/licence_scan.py
 ```
 
+On GitHub, pull requests and merges to `main` run the main test suite on Linux. To build and smoke the Windows app on a pull request, add the `windows-build` label or run the **CI** workflow by hand from Actions. Every merge to `main` runs the Windows PyInstaller build and frozen smokes (including the locked PDF smoke) and uploads the built app as an artifact. Tag pushes do the same.
+
 Public claims are mapped to evidence in [docs/claims-evidence.md](docs/claims-evidence.md). Provenance records for bundled third-party binaries are in [docs/dependency-provenance.md](docs/dependency-provenance.md).
 
 Optional public benchmarks: see [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Download with `python scripts/download_benchmarks.py`, then `python scripts/run_acceptance.py`.
+
+## Drawing PDF Optimiser Pro
+
+SpecRunner plans a paid version for offices. This free app stays free and open source under the MIT licence.
+
+## Contributing
+
+Bug reports and ideas are welcome as GitHub issues. We're not taking outside pull requests yet. Before we do, contributors will need to sign a contributor agreement, because SpecRunner may also use this code in a paid version.
+
+Fixes for bugs, security and compression come first. New features need a chat in an issue before any code. Out of scope: PDF editing, OCR, AI enhancement and cloud storage.
 
 ## Licence
 
