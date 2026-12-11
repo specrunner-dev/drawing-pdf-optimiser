@@ -27,13 +27,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Require tag to match pyproject version
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
           tag="${GITHUB_REF#refs/tags/}"
           ver=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
           expected="v${ver}"
           if [ "$tag" != "$expected" ]; then
-            echo "Tag $tag does not match pyproject version (expected $expected)"
+            echo "Tag '$tag' does not match the pyproject version. Tags must be exactly '$expected' (a tag without the leading 'v' is not accepted)."
             exit 1
           fi
 
@@ -215,6 +215,7 @@ jobs:
             "--dpo-smoke-evidence=$evidence"
           )
           $p = Start-Process -FilePath $exe -ArgumentList $args -PassThru -WindowStyle Hidden
+          $null = $p.Handle
           $deadline = (Get-Date).AddSeconds(120)
           while ((Get-Date) -lt $deadline) {
             if (Test-Path -LiteralPath $evidence) { break }
@@ -227,7 +228,8 @@ jobs:
             $killed = $true
           }
           try { $p.WaitForExit(5000) } catch { }
-          Write-Host "Shipped smoke pid=$($p.Id) HasExited=$($p.HasExited) killed=$killed ExitCode=$($p.ExitCode)"
+          $exitCodeText = if ($p.HasExited) { $p.ExitCode } else { "<still running>" }
+          Write-Host "Shipped smoke pid=$($p.Id) HasExited=$($p.HasExited) killed=$killed ExitCode=$exitCodeText"
           if (Test-Path -LiteralPath $progress) {
             Write-Host "--- smoke progress ---"
             Get-Content -LiteralPath $progress
@@ -311,8 +313,10 @@ jobs:
             "--dpo-smoke-pdf=$locked",
             "--dpo-smoke-out=$out"
           )
-          $proc = Start-Process -FilePath $exe -ArgumentList $argList -Wait -PassThru -NoNewWindow `
+          $proc = Start-Process -FilePath $exe -ArgumentList $argList -PassThru -NoNewWindow `
             -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+          $null = $proc.Handle
+          $proc.WaitForExit()
           $stdoutText = if (Test-Path -LiteralPath $stdoutLog) { Get-Content -LiteralPath $stdoutLog -Raw } else { "" }
           $stderrText = if (Test-Path -LiteralPath $stderrLog) { Get-Content -LiteralPath $stderrLog -Raw } else { "" }
           if ($proc.ExitCode -ne 0) {
@@ -322,7 +326,8 @@ jobs:
           }
           $smokeText = ("$stdoutText$stderrText").Trim()
           Write-Host $smokeText
-          if ($smokeText -notmatch "version=$([regex]::Escape($expectedVer))") {
+          $versionMatch = [regex]::Match($smokeText, "version=(?<v>\S+)")
+          if (-not $versionMatch.Success -or $versionMatch.Groups["v"].Value -notmatch "^$([regex]::Escape($expectedVer))$") {
             throw "Frozen smoke version mismatch (expected version=$expectedVer in: $smokeText)"
           }
           if (-not (Test-Path -LiteralPath $out)) { throw "Missing optimised output from frozen smoke" }
