@@ -57,29 +57,49 @@ def test_taskkill_tree_passes_create_no_window(monkeypatch, tmp_path):
     assert flags & _FAKE_CREATE_NO_WINDOW
 
 
+_SPAWN_FUNCS = ("Popen", "run", "check_output", "check_call", "call", "getoutput")
+
+
 def test_every_subprocess_spawn_in_src_passes_creationflags():
     sites: list[str] = []
     for path in sorted(SRC.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        module_names = {"subprocess"}
+        bare_names: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "subprocess" and alias.asname:
+                        module_names.add(alias.asname)
+            elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+                for alias in node.names:
+                    if alias.name in _SPAWN_FUNCS:
+                        bare_names[alias.asname or alias.name] = alias.name
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             func = node.func
+            matched = None
             if (
                 isinstance(func, ast.Attribute)
-                and func.attr in ("Popen", "run")
+                and func.attr in _SPAWN_FUNCS
                 and isinstance(func.value, ast.Name)
-                and func.value.id == "subprocess"
+                and func.value.id in module_names
             ):
-                sites.append(f"{path.relative_to(ROOT)}:{node.lineno}")
-                keywords = {kw.arg for kw in node.keywords}
-                assert "creationflags" in keywords, (
-                    f"{path.relative_to(ROOT)}:{node.lineno} spawns a child "
-                    "without creationflags (console flash on Windows)"
-                )
+                matched = func.attr
+            elif isinstance(func, ast.Name) and func.id in bare_names:
+                matched = bare_names[func.id]
+            if matched is None:
+                continue
+            sites.append(f"{path.relative_to(ROOT)}:{node.lineno}")
+            keywords = {kw.arg for kw in node.keywords}
+            assert "creationflags" in keywords, (
+                f"{path.relative_to(ROOT)}:{node.lineno} spawns a child "
+                "without creationflags (console flash on Windows)"
+            )
     assert len(sites) >= 4, f"expected the known spawn sites, found {sites}"
 
 
 def test_subprocess_module_used_is_the_stdlib_one():
     assert vv.subprocess is subprocess
-    assert sys.platform in ("win32", "linux", "darwin") or True
+    assert sys.platform in ("win32", "linux", "darwin")
