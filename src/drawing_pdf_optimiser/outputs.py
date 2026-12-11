@@ -103,6 +103,12 @@ def validate_output_dir(out_dir: str | os.PathLike) -> str | None:
     """
     folder = Path(out_dir)
     if os.path.lexists(folder) and not folder.is_dir():
+        if folder.is_symlink() and not folder.exists():
+            return (
+                f"The save folder {folder} could not be used because the name "
+                "is a link pointing to a file or folder that does not exist. "
+                "Remove the link or choose another folder and try again."
+            )
         return (
             f"The save folder {folder} could not be used because a file is "
             "already there instead of a folder. Choose another folder and try again."

@@ -445,6 +445,17 @@ def test_validate_output_dir_rejects_a_link_to_a_file(tmp_path):
     assert "instead of a folder" in message
 
 
+def test_validate_output_dir_rejects_a_dangling_link_with_its_own_reason(tmp_path):
+    from drawing_pdf_optimiser.outputs import validate_output_dir
+
+    link = tmp_path / "link"
+    _symlink_to(tmp_path / "missing-folder", link)
+    message = validate_output_dir(link)
+    assert message is not None
+    assert "does not exist" in message
+    assert "a file is already there" not in message
+
+
 def test_keep_both_skips_a_dangling_link(tmp_path):
     src = tmp_path / "Plans.pdf"
     src.write_bytes(b"x")
