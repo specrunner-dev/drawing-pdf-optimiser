@@ -4,6 +4,12 @@ from __future__ import annotations
 import errno
 
 
+def _redact_network_paths(text: str) -> str:
+    from .run_log import redact_network_paths
+
+    return redact_network_paths(text)
+
+
 class OptimiseCancelled(Exception):
     """Optimise run was cancelled before completing."""
 
@@ -42,7 +48,7 @@ def user_message(exc: BaseException) -> str:
     if isinstance(exc, CadcompPoolSpawnStall):
         detail = str(exc).strip()
         if detail:
-            return (
+            return _redact_network_paths(
                 f"Parallel linework compression stalled ({detail}). "
                 "The original was not changed."
             )
@@ -50,11 +56,11 @@ def user_message(exc: BaseException) -> str:
             "Parallel linework compression stalled. The original was not changed."
         )
     if isinstance(exc, PageContentTooLarge):
-        return str(exc)
+        return _redact_network_paths(str(exc))
     from .content_limits import PageContentUnreadable
 
     if isinstance(exc, PageContentUnreadable):
-        return str(exc)
+        return _redact_network_paths(str(exc))
     if isinstance(exc, OptimiseCancelled):
         return (
             "Cancelled. The original was not changed, and no output file was written."
@@ -72,7 +78,7 @@ def user_message(exc: BaseException) -> str:
             "elsewhere, and that you have permission."
         )
     if isinstance(exc, ValueError) and "limit is" in str(exc):
-        return str(exc)
+        return _redact_network_paths(str(exc))
     text = str(exc).lower()
     if getattr(exc, "dpo_step", None):
         return _generic_message(exc)
@@ -111,7 +117,7 @@ _PRE_RUN_REASON_PREFIXES: tuple[str, ...] = (
 
 def while_step_message(step: str | None, detail: str) -> str:
     """Plain reason when the original was kept, naming the step when relevant."""
-    text = (detail or "").strip()
+    text = _redact_network_paths((detail or "").strip())
     if not text:
         text = "The run could not finish. The original was not changed."
         step = step or "starting the run"
@@ -161,4 +167,4 @@ def _generic_message(exc: BaseException) -> str:
     log = getattr(exc, "_dpo_log_path", None)
     if log is not None:
         text += f" Details were saved to {log}."
-    return text
+    return _redact_network_paths(text)

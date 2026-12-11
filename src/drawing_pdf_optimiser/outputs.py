@@ -11,6 +11,7 @@ from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
 
+from .run_log import redact_network_paths
 from .settings import APP_FOLDER_NAME
 
 
@@ -96,11 +97,19 @@ def _reason_text(exc: OSError) -> str:
 def validate_output_dir(out_dir: str | os.PathLike) -> str | None:
     """Check a save folder can be used, creating it if needed.
 
-    Returns a plain error message stating the real reason, or None when the
-    folder exists (or was created) and can be written to. A folder reached
-    through a link is fine when the link leads to a folder; a file, or a
-    link to a file, in the folder's place is not.
+    Returns a plain error message stating the real reason (with any network
+    path redacted), or None when the folder exists (or was created) and can
+    be written to. A folder reached through a link is fine when the link
+    leads to a folder; a file, or a link to a file, in the folder's place
+    is not.
     """
+    message = _validate_output_dir(out_dir)
+    if message is None:
+        return None
+    return redact_network_paths(message)
+
+
+def _validate_output_dir(out_dir: str | os.PathLike) -> str | None:
     folder = Path(out_dir)
     if os.path.lexists(folder) and not folder.is_dir():
         if folder.is_symlink() and not folder.exists():
