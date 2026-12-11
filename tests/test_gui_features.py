@@ -615,6 +615,85 @@ def test_prompt_enter_activates_focused_button(app):
     assert result["value"] is True
 
 
+def test_run_controls_disabled_while_busy(app):
+    app._busy = True
+    app._refresh_busy_controls()
+    assert str(app.btn_reset_tally.cget("state")) == "disabled"
+    assert str(app.skip_checks_box.cget("state")) == "disabled"
+    app._reset_tally()
+    assert not app._prompt_active
+    app._finish_busy()
+    assert str(app.btn_reset_tally.cget("state")) == "normal"
+    assert str(app.skip_checks_box.cget("state")) == "normal"
+
+
+def test_prompt_hide_keeps_run_controls_disabled_while_busy(app):
+    app._busy = True
+    started = app._begin_inline_prompt(
+        "Working prompt",
+        [("ok", "OK")],
+        default="ok",
+        escape="ok",
+        on_answer=lambda _v: None,
+    )
+    assert started
+    _click_prompt_button(app, "OK")
+    assert str(app.btn_reset_tally.cget("state")) == "disabled"
+    assert str(app.skip_checks_box.cget("state")) == "disabled"
+    app._finish_busy()
+
+
+def test_worker_prompt_queues_behind_user_prompt(app):
+    app._cancel.clear()
+    app.winfo_toplevel().deiconify()
+    app._reset_tally()
+    assert app._prompt_active
+    assert app._prompt_var.get().startswith("Reset total")
+    result: dict = {"value": None}
+
+    def worker() -> None:
+        result["value"] = app._ask_continue_locked("secret.pdf")
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    _wait_until(app, lambda: False, timeout=1)
+    assert result["value"] is None
+    assert app._prompt_var.get().startswith("Reset total")
+    _click_prompt_button(app, "Cancel")
+    _pump(
+        app,
+        lambda: app._prompt_var.get().startswith("This file is encrypted"),
+        timeout=10,
+    )
+    assert app._prompt_active
+    _click_prompt_button(app, "Continue")
+    thread.join(timeout=10)
+    assert result["value"] is True
+
+
+def test_worker_prompt_waiting_unblocks_on_cancel(app):
+    app._cancel.clear()
+    app.winfo_toplevel().deiconify()
+    app._reset_tally()
+    assert app._prompt_active
+    result: dict = {"value": None}
+
+    def worker() -> None:
+        result["value"] = app._ask_continue_locked("secret.pdf")
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    _wait_until(app, lambda: False, timeout=1)
+    assert result["value"] is None
+    app._cancel.set()
+    thread.join(timeout=10)
+    assert result["value"] is False
+    assert app._prompt_active
+    assert app._prompt_var.get().startswith("Reset total")
+    _click_prompt_button(app, "Cancel")
+    app._cancel.clear()
+
+
 def test_startup_cleans_stale_temp_files_in_the_save_folder(tmp_path, monkeypatch):
     monkeypatch.setenv("DPO_SETTINGS_DIR", str(tmp_path / "settings"))
     out = tmp_path / "out"

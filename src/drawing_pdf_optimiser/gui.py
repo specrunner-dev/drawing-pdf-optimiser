@@ -709,6 +709,11 @@ class OptimiserFrame(ttk.Frame):
         state = tk.NORMAL if has_rows and not self._busy else tk.DISABLED
         self.btn_clear_list.configure(state=state)
 
+    def _refresh_busy_controls(self) -> None:
+        state = tk.DISABLED if self._busy else tk.NORMAL
+        self.btn_reset_tally.configure(state=state)
+        self.skip_checks_box.configure(state=state)
+
     def _clear_result_list(self) -> None:
         if self._busy:
             return
@@ -900,6 +905,7 @@ class OptimiserFrame(ttk.Frame):
         if getattr(self, "btn_optimise", None) is not None:
             self._refresh_optimize_button()
             self._refresh_clear_list_button()
+            self._refresh_busy_controls()
 
     def _prompt_return_key(self) -> None:
         """Enter activates the focused prompt button, else the default choice."""
@@ -934,6 +940,18 @@ class OptimiserFrame(ttk.Frame):
         root = self.winfo_toplevel()
         try:
             root.after(0, self._dismiss_inline_prompt)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _schedule_dismiss_prompt_owned_by(self, on_answer) -> None:
+        """Dismiss the panel only if it still shows the prompt owned by on_answer."""
+
+        def _dismiss_if_owner() -> None:
+            if self._prompt_active and self._prompt_on_answer is on_answer:
+                self._dismiss_inline_prompt()
+
+        try:
+            self.winfo_toplevel().after(0, _dismiss_if_owner)
         except (tk.TclError, RuntimeError):
             pass
 
@@ -1014,6 +1032,9 @@ class OptimiserFrame(ttk.Frame):
     def _on_skip_checks_toggled(self) -> None:
         if not self.skip_checks_var.get():
             return
+        if self._busy:
+            self.skip_checks_var.set(False)
+            return
 
         def on_answer(choice: str) -> None:
             if choice != "off":
@@ -1044,6 +1065,9 @@ class OptimiserFrame(ttk.Frame):
         )
 
     def _reset_tally(self) -> None:
+        if self._busy:
+            return
+
         def on_answer(choice: str) -> None:
             if choice != "reset":
                 return
@@ -1114,7 +1138,7 @@ class OptimiserFrame(ttk.Frame):
                 answer.put(choice)
 
         def _show() -> None:
-            if self._cancel.is_set():
+            if self._cancel.is_set() or answer.full():
                 _put(ClashChoice.CANCEL)
                 return
             started = self._begin_inline_prompt(
@@ -1131,12 +1155,15 @@ class OptimiserFrame(ttk.Frame):
                 on_answer=_put,
             )
             if not started:
-                _put(ClashChoice.CANCEL)
+                try:
+                    root.after(100, _show)
+                except tk.TclError:
+                    pass
 
         root.after(0, _show)
         while True:
             if self._cancel.is_set():
-                self._schedule_dismiss_inline_prompt()
+                self._schedule_dismiss_prompt_owned_by(_put)
                 return ClashChoice.CANCEL
             try:
                 return answer.get(timeout=0.25)
@@ -1193,6 +1220,9 @@ class OptimiserFrame(ttk.Frame):
                 answer.put(choice)
 
         def _show() -> None:
+            if self._cancel.is_set() or answer.full():
+                _put("skip")
+                return
             started = self._begin_inline_prompt(
                 "This file is encrypted\n\n"
                 f"{name} is encrypted. The original will not be changed. "
@@ -1204,13 +1234,16 @@ class OptimiserFrame(ttk.Frame):
                 on_answer=_put,
             )
             if not started:
-                _put("skip")
+                try:
+                    root.after(100, _show)
+                except tk.TclError:
+                    pass
 
         root.after(0, _show)
         try:
             while True:
                 if self._cancel.is_set():
-                    self._schedule_dismiss_inline_prompt()
+                    self._schedule_dismiss_prompt_owned_by(_put)
                     return False
                 try:
                     choice = answer.get(timeout=0.25)
@@ -1391,6 +1424,7 @@ class OptimiserFrame(ttk.Frame):
         self.btn_cancel.configure(state=tk.NORMAL)
         self.btn_optimise.configure(state=tk.DISABLED)
         self._refresh_clear_list_button()
+        self._refresh_busy_controls()
         preset = self.preset_var.get()
         skip_checks = bool(self.skip_checks_var.get())
         out_dir = self._output_dir()
@@ -1537,6 +1571,7 @@ class OptimiserFrame(ttk.Frame):
         self.btn_cancel.configure(state=tk.DISABLED)
         self._refresh_optimize_button()
         self._refresh_clear_list_button()
+        self._refresh_busy_controls()
         self.card_status_var.set("")
         self._active_row_iid = None
 
