@@ -40,7 +40,7 @@ from .io_util import (
     file_identity,
 )
 from .presets import PRESETS, PresetName, normalise_preset
-from .run_log import log_failure
+from .run_log import log_failure, redact_exception_paths, redact_network_paths, redact_path
 from .verify_checks import verify_output
 from .visual_verify import (
     find_failing_pages,
@@ -402,7 +402,7 @@ def optimise(
                     "protection. The original was not changed."
                 )
                 if path is not None:
-                    detail += f" Details were saved to {path}."
+                    detail += f" Details were saved to {redact_path(str(path))}."
                 return OptimiseResult(
                     success=False,
                     kept_original=True,
@@ -460,7 +460,7 @@ def optimise(
                     "The new file did not pass checks. The original was not changed."
                 )
             )
-            msg = while_step_message("checking the finished file", raw)
+            msg = while_step_message("checking the finished file", redact_network_paths(raw))
             return OptimiseResult(
                 success=False,
                 kept_original=True,
@@ -569,7 +569,7 @@ def optimise(
                     "overwritten. Rename or move that file if you want to optimise again."
                 )
             else:
-                reason = exc.strerror or str(exc)
+                reason = redact_exception_paths(exc.strerror or str(exc), exc)
                 exists_message = (
                     f"Could not save {fname}. The save folder could not be used "
                     f"({reason}). Choose another folder and try again."

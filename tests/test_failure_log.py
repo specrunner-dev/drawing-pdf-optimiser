@@ -361,7 +361,7 @@ def test_redact_long_backslash_run_is_fast(monkeypatch, tmp_path):
     out = run_log.redact_user_paths(dotted)
     assert time.perf_counter() - start < 1.0
     assert "srv" not in out
-    assert "because disk full" in out
+    assert "because" not in out
     paren_heavy = bs * 2 + "srv" + bs + "share" + bs + (" (" * 100_000)
     start = time.perf_counter()
     out = run_log.redact_user_paths(paren_heavy)
@@ -372,30 +372,43 @@ def test_redact_long_backslash_run_is_fast(monkeypatch, tmp_path):
     out = run_log.redact_user_paths(dots_heavy)
     assert time.perf_counter() - start < 1.0
     assert "srv" not in out
+    mixture = (" ( " + bs + " file://a/") * 80_000
+    assert len(mixture) >= 1_000_000
+    start = time.perf_counter()
+    out = run_log.redact_user_paths(mixture)
+    assert time.perf_counter() - start < 1.0
+    assert "file://a/" not in out
+    share_paren = (bs * 2 + "srv" + bs + "share" + bs + " (") * 80_000
+    assert len(share_paren) >= 1_000_000
+    start = time.perf_counter()
+    out = run_log.redact_user_paths(share_paren)
+    assert time.perf_counter() - start < 1.0
+    assert "srv" not in out
 
 
-def test_redact_unc_path_keeps_the_reason_after_it(monkeypatch, tmp_path):
+def test_redact_unquoted_unc_path_redacts_to_line_end(monkeypatch, tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     bs = chr(92)
+    token = bs * 2 + "<network-folder>"
     unc = bs * 2 + "srv" + bs + "share" + bs + "My Dir" + bs + "x.pdf"
     cases = [
-        (f"failed: {unc} because disk full", "because disk full"),
-        (f"failed: {unc} locked by another program", "locked by another program"),
-        (f"failed: {unc}: access denied", "access denied"),
-        (f"failed: {unc} (locked)", "(locked)"),
-        ("failed: //srv/share/My Dir/x.pdf because disk full", "because disk full"),
-        ("failed: file://srv/share/My Dir/x.pdf because disk full", "because disk full"),
+        f"failed: {unc} because disk full",
+        f"failed: {unc} locked by another program",
+        f"failed: {unc}: access denied",
+        f"failed: {unc} (locked)",
+        "failed: //srv/share/My Dir/x.pdf because disk full",
+        "failed: file://srv/share/My Dir/x.pdf because disk full",
     ]
-    for text, reason in cases:
+    for text in cases:
         out = run_log.redact_user_paths(text)
-        assert reason in out, text
-        assert "srv" not in out, text
-        assert "My Dir" not in out, text
-        assert "x.pdf" not in out, text
+        assert out == f"failed: {token}", text
+        assert "srv" not in out
+        assert "My Dir" not in out
+        assert "x.pdf" not in out
 
 
 def test_redact_windows_long_path_unc(monkeypatch, tmp_path):
@@ -409,7 +422,7 @@ def test_redact_windows_long_path_unc(monkeypatch, tmp_path):
     out = run_log.redact_user_paths(f"failed: {unc} because disk full")
     assert "srv" not in out
     assert "plan set" not in out
-    assert "because disk full" in out
+    assert "because" not in out
     out_plain = run_log.redact_user_paths(f"failed: {unc}")
     assert "srv" not in out_plain
     assert "plan set" not in out_plain
@@ -422,18 +435,16 @@ def test_redact_unc_filename_with_parenthesis(monkeypatch, tmp_path):
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     bs = chr(92)
+    token = bs * 2 + "<network-folder>"
     unc = bs * 2 + "srv" + bs + "share" + bs + "file(1).pdf"
     out = run_log.redact_user_paths(f"failed: {unc}")
     assert "srv" not in out
     assert "file(1)" not in out
     assert ".pdf" not in out
     out_reason = run_log.redact_user_paths(f"failed: {unc} because disk full")
-    assert "srv" not in out_reason
-    assert "file(1)" not in out_reason
-    assert "because disk full" in out_reason
+    assert out_reason == f"failed: {token}"
     out_parens = run_log.redact_user_paths(f"failed: ({bs * 2}srv{bs}share{bs}x.pdf)")
-    assert "srv" not in out_parens
-    assert ")" in out_parens
+    assert out_parens == f"failed: ({token}"
 
 
 def test_redact_unc_path_with_parenthesised_names(monkeypatch, tmp_path):
@@ -443,44 +454,109 @@ def test_redact_unc_path_with_parenthesised_names(monkeypatch, tmp_path):
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     bs = chr(92)
+    token = bs * 2 + "<network-folder>"
     first = bs * 2 + "srv" + bs + "share" + bs + "plan (1).pdf"
     out = run_log.redact_user_paths(f"saved {first} ok")
-    assert "srv" not in out
-    assert "plan" not in out
-    assert "(1)" not in out
-    assert "ok" in out
+    assert out == f"saved {token}"
     second = bs * 2 + "srv" + bs + "share" + bs + "Job (Rev B)" + bs + "plan set.pdf"
     out = run_log.redact_user_paths(f"failed: {second} because disk full")
-    assert "srv" not in out
-    assert "Rev B" not in out
-    assert "plan set" not in out
-    assert "because disk full" in out
+    assert out == f"failed: {token}"
     third = bs * 2 + "srv" + bs + "share" + bs + "out"
     out = run_log.redact_user_paths(
         f"The save folder {third} could not be written to "
         "(Access is denied). Choose another folder and try again."
     )
-    assert "srv" not in out
-    assert "(Access is denied)" in out
-    assert "Choose another folder" in out
+    assert out == f"The save folder {token}"
     dotted_folder = bs * 2 + "srv" + bs + "share" + bs + "v1.2 drawings" + bs + "plan"
     out = run_log.redact_user_paths(f"saved {dotted_folder}")
-    assert "srv" not in out
-    assert "drawings" not in out
-    assert bs + "plan" not in out
+    assert out == f"saved {token}"
     dotted_file = dotted_folder + ".pdf"
     out = run_log.redact_user_paths(f"saved {dotted_file} because disk full")
-    assert "srv" not in out
-    assert "drawings" not in out
-    assert "because disk full" in out
+    assert out == f"saved {token}"
     client_folder = bs * 2 + "srv" + bs + "share" + bs + "Client (A)" + bs + "plan.pdf"
     out = run_log.redact_user_paths(f"saved {client_folder}")
-    assert "srv" not in out
-    assert "Client" not in out
-    assert "plan.pdf" not in out
+    assert out == f"saved {token}"
     out = run_log.redact_user_paths(f"saved {client_folder} because disk full")
-    assert "Client" not in out
-    assert "because disk full" in out
+    assert out == f"saved {token}"
+
+
+def test_redact_path_values(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    token = bs * 2 + "<network-folder>"
+    network_values = [
+        bs * 2 + "srv" + bs + "share" + bs + "Client (A)",
+        bs * 2 + "srv" + bs + "share" + bs + "Client A; B" + bs + "plan.pdf",
+        bs * 2 + "srv" + bs + "share" + bs + "St. Mary's School" + bs + "plan.pdf",
+        "//srv/share/plan.pdf",
+        "file://srv/share/plan.pdf",
+        "file:////srv/share/plan.pdf",
+        bs * 2 + "?" + bs + "UNC" + bs + "srv" + bs + "share" + bs + "plan.pdf",
+        bs * 2 + "[fe80::1]" + bs + "share" + bs + "plan.pdf",
+    ]
+    for value in network_values:
+        assert run_log.redact_path(value) == token, value
+    local_values = [
+        "C:" + bs + "Users" + bs + "me" + bs + "plan.pdf",
+        "/home/me/plan.pdf",
+        "plan.pdf",
+        "file:///C:/Temp/x.pdf",
+        "file:///home/me/x.pdf",
+    ]
+    for value in local_values:
+        assert run_log.redact_path(value) == value, value
+
+
+def test_redact_quoted_winerror_and_local_strings(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    token = bs * 2 + "<network-folder>"
+    quoted = "'" + bs * 4 + "srv" + bs * 2 + "share" + bs * 2 + "x.pdf" + "'"
+    out = run_log.redact_user_paths(f"[WinError 5] Access is denied: {quoted}")
+    assert "srv" not in out
+    assert "Access is denied" in out
+    assert token in out
+    out = run_log.redact_user_paths('failed: "file://srv/share/x.pdf" locked')
+    assert "srv" not in out
+    assert "locked" in out
+    local_quoted = '"' + "C:" + bs + "Users" + bs + "me" + bs + "x.pdf" + '"'
+    out = run_log.redact_user_paths(f"saved {local_quoted} ok")
+    assert local_quoted in out
+
+
+def test_redact_leaking_folder_names_in_free_text(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    base = bs * 2 + "srv" + bs + "share" + bs
+    cases = [
+        (base + "St. Mary's School" + bs + "plan.pdf", ("Mary", "School")),
+        (base + "Mt. Eden House (Rev.B) could not be written to (Permission denied)", ("Eden", "Permission denied")),
+        (base + "Elev. 1 of 2.dwg.pdf because disk full", ("Elev", "dwg")),
+        (base + "Plan (copy) ok", ("copy",)),
+        (base + "Plan (final)", ("final",)),
+        (base + "Client A; B" + bs + "plan.pdf", ("Client", "plan.pdf")),
+        (
+            bs * 2 + "nas" + bs + "jobs" + bs + "2024-031 Smith & Co (Stage 2)" + bs + "Rev C.1" + bs + "A-101 Plan (issued).pdf",
+            ("Smith", "issued", "Rev C.1"),
+        ),
+    ]
+    for text, fragments in cases:
+        out = run_log.redact_user_paths(f"failed: {text}")
+        assert "srv" not in out and "nas" not in out, text
+        for fragment in fragments:
+            assert fragment not in out, (text, fragment)
 
 
 def test_log_failure_still_reports_path_when_trimming_fails(monkeypatch, tmp_path):

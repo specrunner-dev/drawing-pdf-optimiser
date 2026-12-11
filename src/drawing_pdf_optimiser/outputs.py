@@ -11,7 +11,7 @@ from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
 
-from .run_log import redact_network_paths
+from .run_log import redact_path
 from .settings import APP_FOLDER_NAME
 
 
@@ -104,7 +104,7 @@ def validate_output_dir(out_dir: str | os.PathLike) -> str | None:
     is not.
     """
     folder = Path(out_dir)
-    display = redact_network_paths(str(folder))
+    display = redact_path(str(folder))
     if os.path.lexists(folder) and not folder.is_dir():
         if folder.is_symlink() and not folder.exists():
             return (

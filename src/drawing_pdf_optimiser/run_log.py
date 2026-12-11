@@ -12,7 +12,6 @@ import stat
 import sys
 import time
 import traceback
-from bisect import bisect_left
 from pathlib import Path
 
 from .settings import APP_FOLDER_NAME
@@ -93,130 +92,59 @@ def _redaction_prefixes() -> list[str]:
 
 _UNC_HOST = r"(?:\[[^\]\s\"'<>]{1,64}+\]|[^\s\\/\"'<>|:*?\[]+)"
 _UNC_BACKSLASH_PATH = re.compile(
-    r"(?<!\\)(?<![\w:])\\{2,}(?:\?\\(?i:UNC)\\|)"
-    + _UNC_HOST
-    + r"(?:\\[^\r\n\"'`\};]*)?"
+    r"(?<!\\)(?<![\w:])\\{2,}(?:\?\\(?i:UNC)\\)?" + _UNC_HOST + r"[^\r\n]*"
 )
-_UNC_SLASH_PATH = re.compile(
-    r"(?<![\w:/])//" + _UNC_HOST + r"/[^\r\n\"'`\};]*"
-)
+_UNC_SLASH_PATH = re.compile(r"(?<![\w:/])//" + _UNC_HOST + r"/[^\r\n]*")
 _FILE_UNC_PATH = re.compile(
-    r"(?<![\w])file:(?://|////)" + _UNC_HOST + r"(?=$|[/\s\"'`,)\};])"
-    r"(?:/[^\r\n\"'`\};]*)?",
+    r"(?<![\w])file:(?://|////)" + _UNC_HOST + r"(?=$|[/\s\"'`,)\};])[^\r\n]*",
     re.IGNORECASE,
 )
+_NETWORK_VALUE_PREFIX = re.compile(
+    r"(?:\\{2,}(?:\?\\(?i:UNC)\\)?|//|file:(?://|////))" + _UNC_HOST,
+    re.IGNORECASE,
+)
+_QUOTED_STRING = re.compile(r"'(?P<single>[^'\r\n]*)'|\"(?P<double>[^\"\r\n]*)\"")
 _NETWORK_TOKEN = r"\\<network-folder>"
-_PATH_TAIL_SEPARATORS = (" because", ": ", ". ")
-_PATH_EXTENSION_END = re.compile(r"\.[A-Za-z0-9]{1,10}(?=[\s,;)\]}]|$)")
-_REASON_PHRASES = (
-    "access is denied",
-    "permission denied",
-    "locked",
-    "the system cannot",
-    "winerror",
-    "errno",
-)
+def redact_path(path: str) -> str:
+    """Replace a network path value with the token; local paths stay unchanged."""
+    if _NETWORK_VALUE_PREFIX.match(path):
+        return _NETWORK_TOKEN
+    return path
 
 
-_REASON_MARKERS = (
-    " because",
-    " locked",
-    " access is denied",
-    " permission denied",
-    " the system cannot",
-    " winerror",
-    " errno",
-)
-
-
-def _paren_cut_candidates(path: str) -> list[int]:
-    """Indices of ' (' that start a reason remark, not a folder or file name part.
-
-    A bracket only ends the path when a known OS reason phrase follows it, or
-    when its closing bracket comes soon after with no path separator inside
-    and no filename continuation (a backslash, slash, letter or extension)
-    after it. Bounded lookahead keeps this linear on bracket-heavy text.
-    """
-    cuts: list[int] = []
-    start = 0
-    while True:
-        index = path.find(" (", start)
-        if index == -1:
-            return cuts
-        rest = path[index + 2 :]
-        if rest[:24].lower().startswith(_REASON_PHRASES):
-            cuts.append(index)
-        else:
-            close = rest.find(")", 0, 128)
-            if close != -1:
-                inside = rest[:close]
-                after_index = index + 2 + close + 1
-                after = path[after_index : after_index + 1]
-                continues = (
-                    after in ("\\", "/")
-                    or after.isalnum()
-                    or _PATH_EXTENSION_END.match(path, after_index) is not None
-                )
-                if "\\" not in inside and "/" not in inside and not continues:
-                    cuts.append(index)
-        start = index + 1
-
-
-def _trim_path_tail(path: str) -> str:
-    """End a matched network path where the following text stops looking like a path.
-
-    Candidate endings come from separators, reason brackets and filename
-    extensions. A candidate is rejected when a path separator still follows
-    it before the next reason phrase or the end of the line, so folder names
-    containing dots, brackets or spaces stay hidden. Slash and marker
-    positions are collected in single passes, keeping this linear.
-    """
-    slashes = [i for i, ch in enumerate(path) if ch in "\\/"]
-    lowered = path.lower()
-    markers: list[int] = []
-    for marker in _REASON_MARKERS:
-        start = 0
-        while True:
-            index = lowered.find(marker, start)
-            if index == -1:
-                break
-            markers.append(index)
-            start = index + 1
-    markers.sort()
-
-    def continues(cut: int) -> bool:
-        marker_at = bisect_left(markers, cut)
-        end = markers[marker_at] if marker_at < len(markers) else len(path)
-        slash_at = bisect_left(slashes, cut)
-        return slash_at < len(slashes) and slashes[slash_at] < end
-
-    candidates: list[int] = []
-    for separator in _PATH_TAIL_SEPARATORS:
-        start = 0
-        while True:
-            index = path.find(separator, start)
-            if index == -1:
-                break
-            candidates.append(index)
-            start = index + 1
-    candidates.extend(_paren_cut_candidates(path))
-    candidates.extend(match.end() for match in _PATH_EXTENSION_END.finditer(path))
-    cut = min((c for c in candidates if not continues(c)), default=len(path))
-    return path[:cut]
-
-
-def _network_token(match: re.Match[str]) -> str:
-    path = match.group(0)
-    trimmed = _trim_path_tail(path)
-    return _NETWORK_TOKEN + path[len(trimmed) :]
+def _quoted_network_token(match: re.Match[str]) -> str:
+    content = match.group("single")
+    quote = "'"
+    if content is None:
+        content = match.group("double") or ""
+        quote = '"'
+    if _NETWORK_VALUE_PREFIX.match(content):
+        return f"{quote}{_NETWORK_TOKEN}{quote}"
+    return match.group(0)
 
 
 def redact_network_paths(text: str) -> str:
-    """Replace UNC and file-URL network paths with a token; local paths stay."""
-    text = _FILE_UNC_PATH.sub(_network_token, text)
-    text = _UNC_BACKSLASH_PATH.sub(_network_token, text)
-    text = _UNC_SLASH_PATH.sub(_network_token, text)
+    """Redact network paths in free text.
+
+    A quoted string whose content starts with a network prefix is redacted
+    whole. An unquoted network path is redacted to the end of the line.
+    Messages built by the app should redact path values with redact_path
+    before formatting instead of relying on this.
+    """
+    text = _QUOTED_STRING.sub(_quoted_network_token, text)
+    text = _FILE_UNC_PATH.sub(lambda _m: _NETWORK_TOKEN, text)
+    text = _UNC_BACKSLASH_PATH.sub(lambda _m: _NETWORK_TOKEN, text)
+    text = _UNC_SLASH_PATH.sub(lambda _m: _NETWORK_TOKEN, text)
     return text
+
+
+def redact_exception_paths(text: str, exc: BaseException) -> str:
+    """Redact network paths in exception text, preferring filename attributes."""
+    for attr in ("filename", "filename2"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, str) and value:
+            text = text.replace(value, redact_path(value))
+    return redact_network_paths(text)
 
 
 def redact_user_paths(text: str) -> str:
@@ -314,8 +242,7 @@ def log_failure(
         path = log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S %z")
-        body = redact_user_paths(
-            "\n".join(
+        joined = "\n".join(
                 [
                     f"=== {stamp}",
                     f"step: {step}",
@@ -330,8 +257,8 @@ def log_failure(
                     ),
                     "",
                 ]
-            )
         )
+        body = redact_user_paths(redact_exception_paths(joined, exc))
         fd = _open_log_fd(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
         try:
             with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as fh:

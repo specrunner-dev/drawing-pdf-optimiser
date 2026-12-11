@@ -19,7 +19,7 @@ from .errors import (
     kept_original_reason,
     user_message,
 )
-from .run_log import log_failure, redact_user_paths
+from .run_log import log_failure, redact_path, redact_user_paths
 from .eta import EtaEstimator, format_eta
 from .io_util import cleanup_stale_temp_files
 from .outputs import ClashChoice, default_output_dir, resolve_output, validate_output_dir
@@ -1602,7 +1602,7 @@ class OptimiserFrame(ttk.Frame):
                 f"{name}: {_fmt_size_log(r.bytes_in)} -> {_fmt_size_log(r.bytes_out)} "
                 f"({r.percent_saved:.1f}% saved) in {r.seconds:.1f} s"
             )
-            self._log_line(f"  Saved to {r.out_path}")
+            self._log_line(f"  Saved to {redact_path(str(r.out_path))}")
             if skipped_checks:
                 self._log_line(SKIP_CHECKS_REMINDER)
             skip_line = linework_skip_user_line(r.details.get("cadcomp") or {})

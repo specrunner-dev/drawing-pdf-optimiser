@@ -458,11 +458,12 @@ def test_validate_output_dir_rejects_a_dangling_link_with_its_own_reason(tmp_pat
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="backslash folder names are POSIX-only")
-def test_validate_output_dir_message_keeps_reason_with_network_folder(tmp_path):
+def test_validate_output_dir_message_keeps_reason_with_network_folder(tmp_path, monkeypatch):
     from drawing_pdf_optimiser.outputs import validate_output_dir
 
     bs = chr(92)
-    blocker = tmp_path / (bs * 2 + "srv" + bs + "share" + bs + "out")
+    monkeypatch.chdir(tmp_path)
+    blocker = Path(bs * 2 + "srv" + bs + "share" + bs + "out")
     blocker.write_bytes(b"x")
     message = validate_output_dir(blocker)
     assert message is not None
@@ -474,6 +475,28 @@ def test_validate_output_dir_message_keeps_reason_with_network_folder(tmp_path):
     assert "srv" not in nested
     assert "Could not create the save folder" in nested
     assert "Choose another folder" in nested
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="backslash folder names are POSIX-only")
+def test_validate_output_dir_write_failure_keeps_system_reason(monkeypatch, tmp_path):
+    from drawing_pdf_optimiser.outputs import validate_output_dir
+
+    bs = chr(92)
+    monkeypatch.chdir(tmp_path)
+    folder = Path(bs * 2 + "srv" + bs + "share" + bs + "Mt. Eden House (Rev.B)")
+    folder.mkdir(parents=True)
+
+    def denied(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(
+        "drawing_pdf_optimiser.outputs.tempfile.NamedTemporaryFile", denied
+    )
+    message = validate_output_dir(folder)
+    assert message is not None
+    assert "srv" not in message
+    assert "Eden" not in message
+    assert "(Permission denied). Choose another folder" in message
 
 
 def test_keep_both_skips_a_dangling_link(tmp_path):

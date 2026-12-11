@@ -158,13 +158,13 @@ def test_encrypt_save_failure_message_is_plain(locked_pdf_path, tmp_path, monkey
 def test_on_screen_messages_redact_network_paths_but_keep_local_ones():
     bs = chr(92)
     unc = bs * 2 + "srv" + bs + "share" + bs + "out folder"
-    save_msg = (
-        f"The save folder {unc} could not be used because a file is "
-        "already there instead of a folder."
+    token = bs * 2 + "<network-folder>"
+    built_msg = (
+        f"The save folder {token} could not be written to "
+        "(Access is denied). Choose another folder and try again."
     )
-    shown = while_step_message("saving the finished file", save_msg)
-    assert "srv" not in shown
-    assert "<network-folder>" in shown
+    shown = while_step_message("saving the finished file", built_msg)
+    assert shown == built_msg
 
     local = "C:" + bs + "Users" + bs + "me" + bs + "out"
     local_msg = (

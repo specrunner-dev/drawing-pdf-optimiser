@@ -4,10 +4,16 @@ from __future__ import annotations
 import errno
 
 
-def _redact_network_paths(text: str) -> str:
-    from .run_log import redact_network_paths
+def _redacted_exception_text(exc: BaseException) -> str:
+    from .run_log import redact_exception_paths
 
-    return redact_network_paths(text)
+    return redact_exception_paths(str(exc), exc)
+
+
+def _redacted_path(value: object) -> str:
+    from .run_log import redact_path
+
+    return redact_path(str(value))
 
 
 class OptimiseCancelled(Exception):
@@ -46,9 +52,9 @@ def user_message(exc: BaseException) -> str:
             "Compressing linework took too long on one page. The original was not changed."
         )
     if isinstance(exc, CadcompPoolSpawnStall):
-        detail = str(exc).strip()
+        detail = _redacted_exception_text(exc).strip()
         if detail:
-            return _redact_network_paths(
+            return (
                 f"Parallel linework compression stalled ({detail}). "
                 "The original was not changed."
             )
@@ -56,11 +62,11 @@ def user_message(exc: BaseException) -> str:
             "Parallel linework compression stalled. The original was not changed."
         )
     if isinstance(exc, PageContentTooLarge):
-        return _redact_network_paths(str(exc))
+        return _redacted_exception_text(exc)
     from .content_limits import PageContentUnreadable
 
     if isinstance(exc, PageContentUnreadable):
-        return _redact_network_paths(str(exc))
+        return _redacted_exception_text(exc)
     if isinstance(exc, OptimiseCancelled):
         return (
             "Cancelled. The original was not changed, and no output file was written."
@@ -78,7 +84,7 @@ def user_message(exc: BaseException) -> str:
             "elsewhere, and that you have permission."
         )
     if isinstance(exc, ValueError) and "limit is" in str(exc):
-        return _redact_network_paths(str(exc))
+        return _redacted_exception_text(exc)
     text = str(exc).lower()
     if getattr(exc, "dpo_step", None):
         return _generic_message(exc)
@@ -117,7 +123,7 @@ _PRE_RUN_REASON_PREFIXES: tuple[str, ...] = (
 
 def while_step_message(step: str | None, detail: str) -> str:
     """Plain reason when the original was kept, naming the step when relevant."""
-    text = _redact_network_paths((detail or "").strip())
+    text = (detail or "").strip()
     if not text:
         text = "The run could not finish. The original was not changed."
         step = step or "starting the run"
@@ -166,5 +172,5 @@ def _generic_message(exc: BaseException) -> str:
     text += " The original was not changed."
     log = getattr(exc, "_dpo_log_path", None)
     if log is not None:
-        text += f" Details were saved to {log}."
-    return _redact_network_paths(text)
+        text += f" Details were saved to {_redacted_path(log)}."
+    return text
