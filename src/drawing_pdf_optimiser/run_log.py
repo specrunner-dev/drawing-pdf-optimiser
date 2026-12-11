@@ -308,6 +308,7 @@ def log_success(
     checks_on: bool = False,
     pages_checked: int = 0,
     pages_total: int = 0,
+    pages_ink_partly_checked: int = 0,
     bytes_in: int | None = None,
     bytes_out: int | None = None,
     elapsed_s: float | None = None,
@@ -329,6 +330,7 @@ def log_success(
             f" preset={preset or '?'}"
             f" checks={'on' if checks_on else 'off'}"
             f" pages_checked={int(pages_checked)}/{int(pages_total)}"
+            f" ink_partly_checked_pages={int(pages_ink_partly_checked)}"
             f" size_in={bytes_in if bytes_in is not None else '?'}"
             f" size_out={bytes_out if bytes_out is not None else '?'}"
             f" elapsed_s={elapsed}"

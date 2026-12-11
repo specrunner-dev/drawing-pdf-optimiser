@@ -15,6 +15,7 @@ import drawing_pdf_optimiser.visual_verify as vv
 from drawing_pdf_optimiser.visual_verify import (
     _approx_max_displacement_mm,
     _compare_grey,
+    _text_ink_check,
     _text_ink_lost,
     _validate_rects_payload,
     check_page_visual,
@@ -193,30 +194,43 @@ def test_text_ink_caps_huge_rect_lists_fast():
     # 50,000 copies of one page-sized box dedupe to one box and stay fast.
     dupes = {"rects": [[0, 0, 200, 200]] * 50_000, "crop": [0, 0, 200, 200], "rotation": 0}
     assert _text_ink_lost(ref, ref, dupes, 72) is False
-    # Over the rect count cap the ink check is skipped, not failed: dense pages
-    # carry far more rects than the cap and must be decided by the pixel checks.
+    # Over the rect count cap a deterministic sample is checked, never skipped:
+    # an identical candidate still passes, marked partly checked.
     many = {
         "rects": [[i % 190, (i // 190) % 190, (i % 190) + 5, ((i // 190) % 190) + 5] for i in range(6001)],
         "crop": [0, 0, 200, 200],
         "rotation": 0,
     }
     assert _text_ink_lost(ref, ref, many, 72) is False
-    # Over the total area cap (4x page area): also skipped, not failed.
+    assert _text_ink_check(ref, ref, many, 72) == (False, True)
+    assert _text_ink_check(ref, ref, payload_page, 72) == (False, False)
     wide = {
         "rects": [[i, 0, i + 100, 100] for i in range(100)],
         "crop": [0, 0, 200, 200],
         "rotation": 0,
     }
     assert _text_ink_lost(ref, ref, wide, 72) is False
-    # Over-cap pages are not flagged as ink lost even when the candidate is blank
-    # where the rects sit; the pixel check is what decides such a page.
+    # A blank candidate over the cap is still flagged when sampled boxes cover
+    # the lost ink (skipping the check over the cap was the gap this closes).
+    # Boxes over the dark block (PDF y 120..150 is pixel rows 50..80 from the top)
+    # come first, then filler boxes elsewhere to pass the cap.
+    inside = [
+        [55 + (k % 9) * 10, 122 + (k // 9) * 4, 60 + (k % 9) * 10, 127 + (k // 9) * 4]
+        for k in range(27)
+    ]
+    blank_payload = {
+        "rects": inside + many["rects"],
+        "crop": [0, 0, 200, 200],
+        "rotation": 0,
+    }
     white = np.full((200, 200), 255, dtype=np.uint8)
-    assert _text_ink_lost(ref, white, many, 72) is False
+    assert _text_ink_lost(ref, white, blank_payload, 72) is True
+    assert _text_ink_check(ref, white, blank_payload, 72) == (True, True)
     assert _text_ink_lost(ref, ref, payload_page, 72) is False
     assert time.monotonic() - start < 5.0
 
 
-def _dense_text_pdf(path) -> None:
+def _dense_text_pdf(path, *, rows=80, cols=80, xstep=7.4, ystep=9.5, size=6) -> None:
     pdf = pikepdf.new()
     page = pdf.add_blank_page(page_size=(612, 792))
     font = pdf.make_indirect(
@@ -232,11 +246,11 @@ def _dense_text_pdf(path) -> None:
         ProcSet=pikepdf.Array([pikepdf.Name.PDF, pikepdf.Name.Text]),
     )
     parts = []
-    for row in range(80):
-        for col in range(80):
-            x = 10 + col * 7.4
-            y = 760 - row * 9.5
-            parts.append(f"BT /F1 6 Tf 1 0 0 1 {x:.2f} {y:.2f} Tm (x) Tj ET\n".encode())
+    for row in range(rows):
+        for col in range(cols):
+            x = 10 + col * xstep
+            y = 760 - row * ystep
+            parts.append(f"BT /F1 {size} Tf 1 0 0 1 {x:.2f} {y:.2f} Tm (x) Tj ET\n".encode())
     page.obj.Contents = pdf.make_stream(b"".join(parts))
     pdf.save(path)
     pdf.close()
@@ -255,6 +269,68 @@ def test_dense_text_page_over_rect_cap_does_not_fall_back(tmp_path):
     )
     assert r.ok
     assert not r.text_ink_lost
+    assert r.text_ink_partly_checked
+
+
+def test_very_dense_text_page_over_rect_cap_still_passes(tmp_path):
+    path = tmp_path / "very_dense.pdf"
+    _dense_text_pdf(path, rows=125, cols=160, xstep=3.7, ystep=6.0, size=4)
+    payload = text_rects_safe(str(path), 0)
+    assert payload is not None
+    assert len(payload["rects"]) > 15_000
+    r = check_page_visual(
+        str(path), str(path), 1, limits_for_preset("best"), compare_sample_text=False
+    )
+    assert r.ok
+    assert not r.text_ink_lost
+    assert r.text_ink_partly_checked
+
+
+def _room_label_pdf(path, *, hide: bool) -> None:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(612, 792))
+    font = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.Type1,
+            BaseFont=pikepdf.Name.Helvetica,
+            Encoding=pikepdf.Name.WinAnsiEncoding,
+        )
+    )
+    page.obj.Resources = pikepdf.Dictionary(
+        Font=pikepdf.Dictionary(F1=font),
+        ProcSet=pikepdf.Array([pikepdf.Name.PDF, pikepdf.Name.Text]),
+    )
+    parts = [b"BT /F1 9 Tf 50 700 Td (Room 101) Tj ET\n"]
+    for row in range(80):
+        for col in range(80):
+            x = 10 + col * 7.4
+            y = 640 - row * 7.5
+            parts.append(f"BT /F1 4 Tf 1 0 0 1 {x:.2f} {y:.2f} Tm (x) Tj ET\n".encode())
+    if hide:
+        parts.append(b"1 1 1 rg 45 695 120 25 re f\n")
+    page.obj.Contents = pdf.make_stream(b"".join(parts))
+    pdf.save(path)
+    pdf.close()
+
+
+def test_hidden_label_over_rect_cap_is_flagged(tmp_path):
+    # Repro shape: one small label hidden under a white rect on a page carrying
+    # over 6000 text rects. The pixel loss is tiny, so only the ink check sees it,
+    # and sampling over the cap must not skip the label box.
+    ref = tmp_path / "room_ref.pdf"
+    cand = tmp_path / "room_hidden.pdf"
+    _room_label_pdf(ref, hide=False)
+    _room_label_pdf(cand, hide=True)
+    payload = text_rects_safe(str(ref), 0)
+    assert payload is not None
+    assert len(payload["rects"]) > 6000
+    r = check_page_visual(
+        str(ref), str(cand), 1, limits_for_preset("good"), compare_sample_text=False
+    )
+    assert r.px_not_explained < 500
+    assert not r.ok
+    assert r.text_ink_lost
 
 
 def test_text_page_numbers_scan_is_time_bounded(tmp_path):
@@ -361,6 +437,67 @@ def test_text_page_numbers_shared_resources_and_form_xobject(tmp_path):
     pdf.close()
     expected = [p for p in range(1, 131) if p != 79]
     assert text_page_numbers(str(path)) == expected
+
+
+def test_text_page_numbers_wall_time_budget_falls_back(tmp_path):
+    # A zero wall-time budget runs out as soon as the file is open, so the scan
+    # gives up and returns no text pages (the caller then uses default sampling).
+    path = tmp_path / "text.pdf"
+    _text_pdf(path, white=False)
+    assert text_page_numbers(str(path), time_budget_s=0.0) == []
+    assert text_page_numbers(str(path)) == [1]
+
+
+def test_text_page_numbers_budget_spreads_to_later_pages(tmp_path):
+    # 150 pages with 300 XObjects each: an unspread budget is spent on the first
+    # pages, but each page reserving an equal share still reaches the form text
+    # at position 100 on the last pages.
+    pdf = pikepdf.new()
+    font = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.Type1,
+            BaseFont=pikepdf.Name.Helvetica,
+            Encoding=pikepdf.Name.WinAnsiEncoding,
+        )
+    )
+    dummy_form = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 10, 10]),
+            Resources=pikepdf.Dictionary(ProcSet=pikepdf.Array([pikepdf.Name.PDF])),
+        )
+    )
+    text_form = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 10, 10]),
+            Resources=pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font)),
+        )
+    )
+    for page_no in range(1, 151):
+        page = pdf.add_blank_page(page_size=(200, 100))
+        xobjects = pikepdf.Dictionary()
+        for i in range(300):
+            xobjects[f"/X{i:03d}"] = text_form if i == 100 else dummy_form
+        resources = pikepdf.Dictionary(
+            XObject=xobjects,
+            ProcSet=pikepdf.Array([pikepdf.Name.PDF]),
+        )
+        if page_no <= 130:
+            # Early pages carry no text form: swap every entry to the dummy form.
+            xobjects = pikepdf.Dictionary()
+            for i in range(300):
+                xobjects[f"/X{i:03d}"] = dummy_form
+            resources = pikepdf.Dictionary(
+                XObject=xobjects,
+                ProcSet=pikepdf.Array([pikepdf.Name.PDF]),
+            )
+        page.obj.Resources = resources
+    path = tmp_path / "spread.pdf"
+    pdf.save(path)
+    pdf.close()
+    assert text_page_numbers(str(path), time_budget_s=60.0) == list(range(131, 151))
 
 
 @pytest.mark.needs_spawn

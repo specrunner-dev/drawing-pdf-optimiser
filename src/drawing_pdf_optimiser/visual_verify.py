@@ -272,6 +272,7 @@ class PageVisualResult:
     reason: str
     skipped_render: bool = False
     text_ink_lost: bool = False
+    text_ink_partly_checked: bool = False
 
 
 # Checking is render-bound, so the number of pages checked is capped. Sets up to
@@ -335,9 +336,12 @@ def sample_page_numbers(
     seed: int = 7,
     text_pages: list[int] | None = None,
 ) -> list[int]:
-    """Pages to check visually, always including a spread of pages that carry text.
+    """Pages to check visually, including a spread of pages that carry text.
 
-    The seed is kept for signature compatibility; selection is deterministic.
+    Text pages come from text_page_numbers, whose scan is budget-bounded, so the
+    text spread is best effort: when the scan finds no text pages the sample is
+    the anchors plus the coverage spread alone. The seed is kept for signature
+    compatibility; selection is deterministic.
     """
     if n_pages <= CHECK_ALL_PAGES_UP_TO:
         return list(range(1, n_pages + 1))
@@ -362,12 +366,14 @@ def _resources_have_font(resources) -> bool:
 
 # A page scan stops at the first text hit and never examines more than this many
 # XObjects in one resources dictionary, so a page with thousands of XObjects
-# cannot make the scan quadratic in pages times XObjects. Across a whole file
-# the scan also stops after this many XObject examinations in total; pages past
-# the budget are treated as carrying no form XObject text (a direct font on the
-# page is still seen, and the sample spread does not depend on the scan alone).
+# cannot make the scan quadratic in pages times XObjects. The examination budget
+# is spread over the pages of the file (each page reserves an equal share), so
+# early pages cannot starve later ones of their scan. A wall-time budget bounds
+# the whole scan on top of that; when it runs out the caller falls back to the
+# default sampling with no text pages at all.
 _TEXT_FONT_SCAN_MAX_XOBJECTS = 200
 _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS = 20_000
+_TEXT_PAGE_SCAN_TIME_BUDGET_S = 2.0
 
 
 def _resources_cache_key(resources):
@@ -409,10 +415,15 @@ def _scan_resources_for_font(resources, budget: dict) -> bool:
     except Exception:
         return False
     for key in keys:
-        if examined >= _TEXT_FONT_SCAN_MAX_XOBJECTS or budget["left"] <= 0:
+        if (
+            examined >= _TEXT_FONT_SCAN_MAX_XOBJECTS
+            or budget["total_left"] <= 0
+            or budget["page_left"] <= 0
+        ):
             break
         examined += 1
-        budget["left"] -= 1
+        budget["total_left"] -= 1
+        budget["page_left"] -= 1
         try:
             value = xobjects.get(key)
             if value.get("/Subtype") == pikepdf.Name.Form and _resources_have_font(
@@ -432,18 +443,37 @@ def _page_has_text(page, cache: dict, budget: dict) -> bool:
     return _resources_have_text_font(resources, cache, budget)
 
 
-def text_page_numbers(pdf_path: str) -> list[int]:
+def text_page_numbers(
+    pdf_path: str,
+    *,
+    time_budget_s: float = _TEXT_PAGE_SCAN_TIME_BUDGET_S,
+) -> list[int]:
     """1-based numbers of pages whose resources (or a form XObject) carry a font.
 
     Identical indirect resources shared by many pages are scanned once. The cache
-    lives for this one call, keyed by object identity inside the opened file, and
-    the XObject scan has a total work budget across all pages in the call.
+    lives for this one call, keyed by object identity inside the opened file. The
+    XObject examination budget is shared across pages with an equal share reserved
+    per page, and the whole scan has a wall-time budget: when it runs out the
+    scan gives up and returns an empty list, so the caller falls back to the
+    default sampling.
     """
     out: list[int] = []
     cache: dict = {}
-    budget = {"left": _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS}
+    started = time.monotonic()
     with pikepdf.open(pdf_path) as pdf:
+        n_pages = len(pdf.pages)
+        share = min(
+            _TEXT_FONT_SCAN_MAX_XOBJECTS,
+            max(1, _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS // max(1, n_pages)),
+        )
+        budget = {
+            "total_left": _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS,
+            "page_left": share,
+        }
         for i, page in enumerate(pdf.pages):
+            if time.monotonic() - started > time_budget_s:
+                return []
+            budget["page_left"] = share
             if _page_has_text(page, cache, budget):
                 out.append(i + 1)
     return out
@@ -1427,12 +1457,13 @@ _TEXT_INK_GREY = 170
 _TEXT_INK_MIN_REF_PX = 30
 _TEXT_INK_MIN_LOSS_PX = 15
 _TEXT_INK_MIN_PRESERVED = 0.4
-# Caps that keep a hostile or broken rect list from turning the ink check into the
-# slowest step of the run. Over a cap the ink check is skipped for that page (the
-# pixel and displacement checks still decide), because dense drawing pages carry
-# far more than 5000 text rects and must not fall back for that alone.
+# Bounds that keep a hostile or broken rect list from turning the ink check into
+# the slowest step of the run, without ever skipping the check. At most this many
+# distinct boxes are checked per page: over the cap an evenly spaced deterministic
+# sample of that size is checked instead (each box is O(1) through the integral
+# images, so total area no longer matters). The raw scan also stops at a fixed
+# number of entries. Sampling or truncation marks the page partly checked.
 _TEXT_INK_MAX_RECTS = 5000
-_TEXT_INK_MAX_AREA_FACTOR = 4
 _TEXT_INK_MAX_RAW_RECTS = 50_000
 
 
@@ -1444,6 +1475,93 @@ def _integral_box_sum(integral: np.ndarray, x0: int, y0: int, x1: int, y1: int) 
     return int(
         integral[y1, x1] - integral[y0, x1] - integral[y1, x0] + integral[y0, x0]
     )
+
+
+def _text_ink_check(
+    ref: np.ndarray,
+    cand: np.ndarray,
+    payload: dict | None,
+    dpi: int,
+) -> tuple[bool, bool]:
+    """(ink_lost, partly_checked) for one page. See _text_ink_lost for the idea.
+
+    The check never skips over a cap. At most _TEXT_INK_MAX_RECTS distinct boxes
+    are summed per page; over that, an evenly spaced deterministic sample of
+    that size is summed instead, and the raw scan stops after
+    _TEXT_INK_MAX_RAW_RECTS entries. Either bound marks the page partly checked
+    so the caller can record that the page was not fully ink-checked.
+    """
+    if not isinstance(payload, dict) or ref.shape != cand.shape:
+        return False, False
+    if payload.get("invalid"):
+        return True, True
+    rotation = payload.get("rotation", 0)
+    if not isinstance(rotation, (int, float)) or not math.isfinite(float(rotation)):
+        return True, True
+    if int(rotation) != 0:
+        return False, False
+    rects = payload.get("rects") or []
+    if not rects:
+        return False, False
+    crop = payload.get("crop")
+    if crop and len(crop) == 4:
+        crop_values = [float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])]
+        if not all(math.isfinite(v) for v in crop_values):
+            return True, True
+        crop_left, crop_top = crop_values[0], crop_values[3]
+    else:
+        crop_left = 0.0
+        crop_top = ref.shape[0] * 72.0 / dpi
+    scale = dpi / 72.0
+    height, width = ref.shape
+    boxes: list[tuple[int, int, int, int]] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    partly = False
+    raw_seen = 0
+    for rect in rects:
+        raw_seen += 1
+        if raw_seen > _TEXT_INK_MAX_RAW_RECTS:
+            partly = True
+            break
+        if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+            return True, True
+        left, bottom, right, top = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+        if not all(math.isfinite(v) for v in (left, bottom, right, top)):
+            return True, True
+        x0 = max(0, int((left - crop_left) * scale) - 2)
+        x1 = min(width, int(np.ceil((right - crop_left) * scale)) + 2)
+        y0 = max(0, int((crop_top - top) * scale) - 2)
+        y1 = min(height, int(np.ceil((crop_top - bottom) * scale)) + 2)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        box = (x0, y0, x1, y1)
+        if box in seen:
+            continue
+        seen.add(box)
+        boxes.append(box)
+    if not boxes:
+        return False, partly
+    if len(boxes) > _TEXT_INK_MAX_RECTS:
+        partly = True
+        last = len(boxes) - 1
+        sampled = [
+            boxes[round(i * last / (_TEXT_INK_MAX_RECTS - 1))]
+            for i in range(_TEXT_INK_MAX_RECTS)
+        ]
+    else:
+        sampled = boxes
+    ref_ink = ref < _TEXT_INK_GREY
+    preserved_mask = ref_ink & (cand < _TEXT_INK_GREY)
+    ref_integral = _integral_image(ref_ink)
+    preserved_integral = _integral_image(preserved_mask)
+    for x0, y0, x1, y1 in sampled:
+        ref_count = _integral_box_sum(ref_integral, x0, y0, x1, y1)
+        if ref_count < _TEXT_INK_MIN_REF_PX:
+            continue
+        preserved = _integral_box_sum(preserved_integral, x0, y0, x1, y1)
+        if preserved < _TEXT_INK_MIN_PRESERVED * ref_count and ref_count - preserved >= _TEXT_INK_MIN_LOSS_PX:
+            return True, partly
+    return False, partly
 
 
 def _text_ink_lost(
@@ -1458,85 +1576,11 @@ def _text_ink_lost(
     it is only painted in (nearly) the background colour. So each run box from the
     original is compared in the two renders: of the dark pixels the original has in
     the box, fewer than 40% still dark in the output (with a real absolute loss)
-    means the text has visually disappeared.
-
-    Ink masks are built once per page and summed box by box through integral
-    images, so each rect costs O(1) regardless of its area. Boxes are deduped in
-    pixels and capped (count and total area): over a cap the ink check is skipped
-    for that page and the pixel and displacement checks decide, so a dense page
-    is never failed for its rect count alone. A non-finite value still fails the
-    page closed.
+    means the text has visually disappeared. Over the rect cap a deterministic
+    sample of boxes is checked instead of all of them (see _text_ink_check).
     """
-    if not isinstance(payload, dict) or ref.shape != cand.shape:
-        return False
-    if payload.get("invalid"):
-        return True
-    rotation = payload.get("rotation", 0)
-    if not isinstance(rotation, (int, float)) or not math.isfinite(float(rotation)):
-        return True
-    if int(rotation) != 0:
-        return False
-    rects = payload.get("rects") or []
-    if not rects:
-        return False
-    crop = payload.get("crop")
-    if crop and len(crop) == 4:
-        crop_values = [float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])]
-        if not all(math.isfinite(v) for v in crop_values):
-            return True
-        crop_left, crop_top = crop_values[0], crop_values[3]
-    else:
-        crop_left = 0.0
-        crop_top = ref.shape[0] * 72.0 / dpi
-    scale = dpi / 72.0
-    height, width = ref.shape
-    boxes: list[tuple[int, int, int, int]] = []
-    seen: set[tuple[int, int, int, int]] = set()
-    total_area = 0
-    max_area = _TEXT_INK_MAX_AREA_FACTOR * height * width
-    raw_seen = 0
-    for rect in rects:
-        raw_seen += 1
-        if raw_seen > _TEXT_INK_MAX_RAW_RECTS:
-            _LOG.debug("text ink check skipped: rect list over raw cap %s", _TEXT_INK_MAX_RAW_RECTS)
-            return False
-        if not isinstance(rect, (list, tuple)) or len(rect) != 4:
-            return True
-        left, bottom, right, top = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
-        if not all(math.isfinite(v) for v in (left, bottom, right, top)):
-            return True
-        x0 = max(0, int((left - crop_left) * scale) - 2)
-        x1 = min(width, int(np.ceil((right - crop_left) * scale)) + 2)
-        y0 = max(0, int((crop_top - top) * scale) - 2)
-        y1 = min(height, int(np.ceil((crop_top - bottom) * scale)) + 2)
-        if x1 <= x0 or y1 <= y0:
-            continue
-        box = (x0, y0, x1, y1)
-        if box in seen:
-            continue
-        seen.add(box)
-        if len(seen) > _TEXT_INK_MAX_RECTS:
-            _LOG.debug("text ink check skipped: %s rects over cap %s", len(seen), _TEXT_INK_MAX_RECTS)
-            return False
-        total_area += (x1 - x0) * (y1 - y0)
-        if total_area > max_area:
-            _LOG.debug("text ink check skipped: rect area over cap %sx page area", _TEXT_INK_MAX_AREA_FACTOR)
-            return False
-        boxes.append(box)
-    if not boxes:
-        return False
-    ref_ink = ref < _TEXT_INK_GREY
-    preserved_mask = ref_ink & (cand < _TEXT_INK_GREY)
-    ref_integral = _integral_image(ref_ink)
-    preserved_integral = _integral_image(preserved_mask)
-    for x0, y0, x1, y1 in boxes:
-        ref_count = _integral_box_sum(ref_integral, x0, y0, x1, y1)
-        if ref_count < _TEXT_INK_MIN_REF_PX:
-            continue
-        preserved = _integral_box_sum(preserved_integral, x0, y0, x1, y1)
-        if preserved < _TEXT_INK_MIN_PRESERVED * ref_count and ref_count - preserved >= _TEXT_INK_MIN_LOSS_PX:
-            return True
-    return False
+    lost, _partly = _text_ink_check(ref, cand, payload, dpi)
+    return lost
 
 
 def _approx_max_displacement_mm(
@@ -1650,15 +1694,17 @@ def check_page_visual(
     )
     shape_mismatch = bool(cmp.get("shape_mismatch"))
     ink_lost = False
+    ink_partly_checked = False
     if not shape_mismatch:
         try:
-            ink_lost = _text_ink_lost(
+            ink_lost, ink_partly_checked = _text_ink_check(
                 ref_g, cand_g, text_rects_safe(ref_path, idx), limits.verify_dpi
             )
         except Exception:
             # A bad rect value fails only this page closed (it falls back to the
             # original page); it must not stop the whole run.
             ink_lost = True
+            ink_partly_checked = True
 
     ok = text_same
     reason = ""
@@ -1690,6 +1736,7 @@ def check_page_visual(
         reason=reason,
         skipped_render=False,
         text_ink_lost=ink_lost,
+        text_ink_partly_checked=ink_partly_checked,
     )
 
 

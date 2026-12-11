@@ -29,6 +29,7 @@ def test_successful_run_writes_one_summary_line(compressible_pdf, tmp_path):
     assert "preset=good" in line
     assert "checks=on" in line
     assert "pages_checked=3/3" in line
+    assert "ink_partly_checked_pages=0" in line
     assert f"size_in={r.bytes_in}" in line
     assert f"size_out={r.bytes_out}" in line
     assert re.search(r"elapsed_s=\d+\.\d", line)

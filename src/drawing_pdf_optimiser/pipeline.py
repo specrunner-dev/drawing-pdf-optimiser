@@ -608,6 +608,11 @@ def optimise(
         worker_starts = frozen_worker_process_starts() - worker_starts_before
         elapsed_s = time.monotonic() - t0
         pages_checked = len(visual_details) if verify else 0
+        pages_ink_partly = (
+            sum(1 for r in visual_details if getattr(r, "text_ink_partly_checked", False))
+            if verify
+            else 0
+        )
         try:
             # Cached from the visual checks when checks ran. When checks were off
             # this opens the input once, only to count pages for the log line.
@@ -619,6 +624,7 @@ def optimise(
             checks_on=bool(verify),
             pages_checked=pages_checked,
             pages_total=pages_total,
+            pages_ink_partly_checked=pages_ink_partly,
             bytes_in=bytes_in,
             bytes_out=bytes_out,
             elapsed_s=elapsed_s,
@@ -645,6 +651,7 @@ def optimise(
                 "visual_check": [r.__dict__ for r in visual_details],
                 "pages_checked": pages_checked,
                 "pages_total": pages_total,
+                "ink_partly_checked_pages": pages_ink_partly,
                 "frozen_worker_starts": worker_starts,
                 "visual_helper_starts": visual_helper_starts,
                 "verify_helper_starts": verify_helper_starts,
