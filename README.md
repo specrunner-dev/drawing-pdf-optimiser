@@ -20,7 +20,7 @@ If a PDF needs a password to open, the app skips it and leaves the file unchange
 
 When checks are on, for sets of 24 pages or fewer, every page is checked against the original. For larger sets, a sample of pages is checked.
 
-In prototype testing on 5 and 6 November 2026, a 96-sheet ArchiCAD set of about 33.1 MB came out roughly 38% to 50% smaller depending on the preset. A second set came out about 24% smaller at the Smallest Size preset. These figures are prototype results from those test sets on those dates. They are not typical or guaranteed results, and your results will vary.
+In prototype testing on 5 and 6 November 2026, a 96-sheet ArchiCAD set of about 33.1 MB came out about 38% smaller with High Quality, 48% smaller with Balanced and 50% smaller with Smallest Size. A second drawing set came out 23.8% smaller at the Smallest Size preset. These figures are prototype results from those test sets on those dates. They are not typical or guaranteed results, and your results will vary.
 
 ## How to use
 

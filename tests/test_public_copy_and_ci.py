@@ -14,7 +14,6 @@ def test_readme_uses_gui_preset_names():
     assert "**Smallest Size**" in readme
     assert "lossless" not in readme.lower()
     assert "no quality loss" not in readme.lower()
-    assert "48%" not in readme
     assert "\n| **Good**" not in readme
     assert "\n| **Better**" not in readme
     assert "\n| **Best**" not in readme
@@ -25,8 +24,10 @@ def test_readme_size_figures_are_labelled_prototype_results():
     assert "private beta" in readme.lower()
     assert "5 and 6 November 2026" in readme
     assert "33.1 MB" in readme
-    assert "38%" in readme and "50%" in readme
-    assert "24%" in readme
+    assert "38% smaller with High Quality" in readme
+    assert "48% smaller with Balanced" in readme
+    assert "50% smaller with Smallest Size" in readme
+    assert "23.8%" in readme
     assert "not typical or guaranteed" in readme.lower()
 
 
