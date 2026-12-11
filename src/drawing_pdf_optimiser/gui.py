@@ -19,10 +19,10 @@ from .errors import (
     kept_original_reason,
     user_message,
 )
-from .run_log import log_failure, redact_user_paths
+from .run_log import log_failure, redact_path, redact_user_paths
 from .eta import EtaEstimator, format_eta
 from .io_util import cleanup_stale_temp_files
-from .outputs import ClashChoice, default_output_dir, resolve_output
+from .outputs import ClashChoice, default_output_dir, resolve_output, validate_output_dir
 from .pipeline import OptimiseResult, linework_skip_user_line, optimise
 from .presets import PRESETS, PresetName
 from .settings import Settings, format_total_saved, load_settings, save_settings
@@ -66,13 +66,14 @@ PRESET_DISPLAY_ID: dict[str, PresetName] = {
 }
 # Wording checked against presets.py (all presets run cadcomp linework tidying).
 PRESET_HELPER: dict[PresetName, str] = {
-    "good": "Near lossless. Images left as-is; linework tidied.",
+    "good": "Images left as they are. Linework tidied and compressed.",
     "better": "Downsamples photos and scans to print quality. Linework tidied with a fine grid snap.",
     "best": "Strongest image compression for email. Linework tidied with a stronger grid snap.",
 }
 
 FONT_FAMILY = "Segoe UI" if sys.platform == "win32" else "TkDefaultFont"
 LOG_EXPORT_MAX_BYTES = 1_000_000
+LOG_WIDGET_MAX_CHARS = 200_000
 LOG_TRUNCATED_PREFIX = "[Older log lines omitted. Showing the last 1 MB only.]\n\n"
 
 
@@ -110,6 +111,12 @@ def _resolve_pending_encrypt_prompt(*, skip: bool = True) -> None:
     pending = _PENDING_ENCRYPT_PROMPT
     if pending is not None and not pending.full():
         pending.put("skip" if skip else "continue")
+    dismiss = getattr(_MAIN_UI, "_dismiss_inline_prompt", None)
+    if callable(dismiss):
+        try:
+            dismiss()
+        except Exception:
+            pass
 
 
 PIKEPDF_SOURCE = (
@@ -314,6 +321,13 @@ class OptimiserFrame(ttk.Frame):
         self._dnd_ready = False
         self._row_meta: dict[str, _HistoryRow] = {}
         self._active_row_iid: str | None = None
+        self._prompt_active = False
+        self._prompt_on_answer = None
+        self._prompt_default = None
+        self._prompt_escape = None
+        self._prompt_buttons: dict = {}
+        self._prompt_saved_states: list = []
+        self._prompt_key_binds: list[str] = []
         self._style = _apply_theme(master)
         self._build()
         cleanup_stale_temp_files(self._output_dir())
@@ -327,6 +341,7 @@ class OptimiserFrame(ttk.Frame):
         self._build_presets(outer)
         self._build_output_bar(outer)
         self._build_options(outer)
+        self._build_prompt_panel(outer)
         self._build_card(outer)
         self._build_footer(outer)
 
@@ -409,12 +424,14 @@ class OptimiserFrame(ttk.Frame):
         )
         self._out_dir_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self._bind_tooltip(self._out_dir_label, full)
-        ttk.Button(bar, text="Change…", command=self._choose_output_dir).pack(
-            side=tk.RIGHT, padx=(4, 0)
+        self.btn_change_out = ttk.Button(
+            bar, text="Change…", command=self._choose_output_dir
         )
-        ttk.Button(
+        self.btn_change_out.pack(side=tk.RIGHT, padx=(4, 0))
+        self.btn_reset_out = ttk.Button(
             bar, text="Reset", style="Text.TButton", command=self._reset_output_dir
-        ).pack(side=tk.RIGHT)
+        )
+        self.btn_reset_out.pack(side=tk.RIGHT)
 
     def _set_output_display(self, path: str) -> None:
         self._out_dir_full = path
@@ -443,12 +460,13 @@ class OptimiserFrame(ttk.Frame):
         self.auto_opt_var = tk.BooleanVar(value=self.settings.auto_optimize_on_drop)
         auto_frame = ttk.Frame(row)
         auto_frame.pack(side=tk.LEFT, padx=(20, 0))
-        ttk.Checkbutton(
+        self.auto_opt_box = ttk.Checkbutton(
             auto_frame,
             text="Auto-optimise on drop",
             variable=self.auto_opt_var,
             command=self._on_auto_opt_toggled,
-        ).pack(side=tk.LEFT)
+        )
+        self.auto_opt_box.pack(side=tk.LEFT)
         self._hint_btn(
             auto_frame,
             "When on, dropping a PDF starts optimisation straight away. "
@@ -458,6 +476,25 @@ class OptimiserFrame(ttk.Frame):
         self.drop_note_var = tk.StringVar(value="")
         self.drop_note = ttk.Label(parent, textvariable=self.drop_note_var, style="Muted.TLabel")
         self.drop_note.pack(anchor=tk.W, pady=(0, 6))
+
+    def _build_prompt_panel(self, parent: ttk.Frame) -> None:
+        self._prompt_panel = tk.Frame(
+            parent, bg=C_AMBER_BG, highlightbackground=C_AMBER, highlightthickness=1
+        )
+        inner = tk.Frame(self._prompt_panel, bg=C_AMBER_BG)
+        inner.pack(fill=tk.X, padx=12, pady=10)
+        self._prompt_var = tk.StringVar(value="")
+        tk.Label(
+            inner,
+            textvariable=self._prompt_var,
+            bg=C_AMBER_BG,
+            fg=C_TEXT,
+            justify=tk.LEFT,
+            anchor=tk.W,
+            wraplength=640,
+        ).pack(fill=tk.X)
+        self._prompt_buttons_row = tk.Frame(inner, bg=C_AMBER_BG)
+        self._prompt_buttons_row.pack(fill=tk.X, pady=(8, 0))
 
     def _hint_btn(self, parent: ttk.Frame, text: str) -> None:
         lbl = ttk.Label(parent, text=" (?)", style="Muted.TLabel", cursor="question_arrow")
@@ -528,9 +565,8 @@ class OptimiserFrame(ttk.Frame):
         ).pack(side=tk.RIGHT)
         btn_row = ttk.Frame(header, style="Card.TFrame")
         btn_row.pack(side=tk.LEFT)
-        ttk.Button(btn_row, text="Add PDF…", command=self._open_files).pack(
-            side=tk.LEFT, padx=(0, 8)
-        )
+        self.btn_add_pdf = ttk.Button(btn_row, text="Add PDF…", command=self._open_files)
+        self.btn_add_pdf.pack(side=tk.LEFT, padx=(0, 8))
         self.btn_optimise = ttk.Button(
             btn_row,
             text="Optimise",
@@ -673,6 +709,11 @@ class OptimiserFrame(ttk.Frame):
         state = tk.NORMAL if has_rows and not self._busy else tk.DISABLED
         self.btn_clear_list.configure(state=state)
 
+    def _refresh_busy_controls(self) -> None:
+        state = tk.DISABLED if self._busy else tk.NORMAL
+        self.btn_reset_tally.configure(state=state)
+        self.skip_checks_box.configure(state=state)
+
     def _clear_result_list(self) -> None:
         if self._busy:
             return
@@ -692,12 +733,13 @@ class OptimiserFrame(ttk.Frame):
         ttk.Label(foot, textvariable=self.tally_var, style="FooterMuted.TLabel").pack(
             side=tk.LEFT
         )
-        ttk.Button(
+        self.btn_reset_tally = ttk.Button(
             foot,
             text="Reset",
             style="Text.TButton",
             command=self._reset_tally,
-        ).pack(side=tk.LEFT, padx=(4, 0))
+        )
+        self.btn_reset_tally.pack(side=tk.LEFT, padx=(4, 0))
         self.btn_open_folder = ttk.Button(
             foot, text="Open output folder", command=self._open_output_folder
         )
@@ -769,6 +811,150 @@ class OptimiserFrame(ttk.Frame):
             "MIT licence. Use Licences for third-party notices.",
         )
 
+    def _prompt_control_widgets(self) -> list:
+        widgets = [
+            self.btn_add_pdf,
+            self.btn_optimise,
+            self.skip_checks_box,
+            self.auto_opt_box,
+            self.btn_change_out,
+            self.btn_reset_out,
+            self.btn_reset_tally,
+            self.btn_clear_list,
+        ]
+        widgets.extend(self._segment_buttons.values())
+        return widgets
+
+    def _begin_inline_prompt(
+        self, message, choices, *, default, escape, on_answer
+    ) -> bool:
+        """Show the inline prompt panel. Only one prompt at a time."""
+        if self._prompt_active:
+            return False
+        self._prompt_active = True
+        self._prompt_on_answer = on_answer
+        self._prompt_default = default
+        self._prompt_escape = escape
+        self._prompt_var.set(message)
+        for child in self._prompt_buttons_row.winfo_children():
+            child.destroy()
+        self._prompt_buttons = {}
+        for value, label in choices:
+            btn = ttk.Button(
+                self._prompt_buttons_row,
+                text=label,
+                command=lambda v=value: self._answer_inline_prompt(v),
+            )
+            btn.pack(side=tk.LEFT, padx=(0, 8))
+            self._prompt_buttons[value] = btn
+        root = self.winfo_toplevel()
+        self._prompt_key_binds = [
+            root.bind(
+                "<Escape>",
+                lambda _e: self._answer_inline_prompt(self._prompt_escape),
+                add="+",
+            ),
+            root.bind(
+                "<Return>",
+                lambda _e: self._prompt_return_key(),
+                add="+",
+            ),
+        ]
+        self._prompt_saved_states = []
+        for widget in self._prompt_control_widgets():
+            try:
+                self._prompt_saved_states.append((widget, str(widget.cget("state"))))
+                widget.configure(state=tk.DISABLED)
+            except tk.TclError:
+                pass
+        self._prompt_panel.pack(fill=tk.X, pady=(0, 10), before=self._card)
+        default_btn = self._prompt_buttons.get(default)
+        if default_btn is not None:
+            default_btn.focus_set()
+        return True
+
+    def _hide_inline_prompt(self) -> None:
+        root = None
+        try:
+            root = self.winfo_toplevel()
+        except tk.TclError:
+            pass
+        if root is not None:
+            for sequence, funcid in zip(
+                ("<Escape>", "<Return>"), self._prompt_key_binds
+            ):
+                try:
+                    root.unbind(sequence, funcid)
+                except tk.TclError:
+                    pass
+        self._prompt_key_binds = []
+        for widget, state in self._prompt_saved_states:
+            try:
+                widget.configure(state=state)
+            except tk.TclError:
+                pass
+        self._prompt_saved_states = []
+        try:
+            self._prompt_panel.pack_forget()
+        except tk.TclError:
+            pass
+        self._prompt_on_answer = None
+        self._prompt_default = None
+        self._prompt_escape = None
+        self._prompt_buttons = {}
+        if getattr(self, "btn_optimise", None) is not None:
+            self._refresh_optimize_button()
+            self._refresh_clear_list_button()
+            self._refresh_busy_controls()
+
+    def _prompt_return_key(self) -> None:
+        """Enter activates the focused prompt button, else the default choice."""
+        try:
+            focused = self.focus_get()
+        except tk.TclError:
+            focused = None
+        if focused is not None:
+            for btn in self._prompt_buttons.values():
+                if str(focused) == str(btn):
+                    btn.invoke()
+                    return
+        self._answer_inline_prompt(self._prompt_default)
+
+    def _answer_inline_prompt(self, value) -> None:
+        if not self._prompt_active:
+            return
+        self._prompt_active = False
+        on_answer = self._prompt_on_answer
+        self._hide_inline_prompt()
+        if on_answer is not None:
+            on_answer(value)
+
+    def _dismiss_inline_prompt(self) -> None:
+        """Hide the prompt without answering (cancel, close, worker gave up)."""
+        if not self._prompt_active:
+            return
+        self._prompt_active = False
+        self._hide_inline_prompt()
+
+    def _schedule_dismiss_inline_prompt(self) -> None:
+        root = self.winfo_toplevel()
+        try:
+            root.after(0, self._dismiss_inline_prompt)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _schedule_dismiss_prompt_owned_by(self, on_answer) -> None:
+        """Dismiss the panel only if it still shows the prompt owned by on_answer."""
+
+        def _dismiss_if_owner() -> None:
+            if self._prompt_active and self._prompt_on_answer is on_answer:
+                self._dismiss_inline_prompt()
+
+        try:
+            self.winfo_toplevel().after(0, _dismiss_if_owner)
+        except (tk.TclError, RuntimeError):
+            pass
+
     def _show_log_dialog(self) -> None:
         win = tk.Toplevel(self.winfo_toplevel())
         win.title("Run log")
@@ -794,6 +980,13 @@ class OptimiserFrame(ttk.Frame):
     def _log_line(self, text: str) -> None:
         self.log.configure(state=tk.NORMAL)
         self.log.insert(tk.END, text + "\n")
+        content = self.log.get("1.0", "end-1c")
+        excess = len(content) - LOG_WIDGET_MAX_CHARS
+        if excess > 0:
+            cut = content.find("\n", excess)
+            delete_upto = excess if cut < 0 else cut + 1
+            if delete_upto > 0:
+                self.log.delete("1.0", f"1.0+{delete_upto}c")
         self.log.see(tk.END)
         self.log.configure(state=tk.DISABLED)
 
@@ -802,7 +995,7 @@ class OptimiserFrame(ttk.Frame):
         return Path(saved) if saved else default_output_dir()
 
     def _choose_output_dir(self) -> None:
-        if self._busy:
+        if self._busy or self._prompt_active:
             return
         start = self._output_dir()
         while not start.is_dir() and start.parent != start:
@@ -815,6 +1008,10 @@ class OptimiserFrame(ttk.Frame):
         if not chosen:
             return
         chosen = os.path.normpath(chosen)
+        folder_error = validate_output_dir(chosen)
+        if folder_error is not None:
+            messagebox.showerror("Save folder", folder_error)
+            return
         self.settings.output_dir = chosen
         self._set_output_display(chosen)
         cleanup_stale_temp_files(chosen)
@@ -823,7 +1020,7 @@ class OptimiserFrame(ttk.Frame):
             self._log_line("Could not remember this folder for next time.")
 
     def _reset_output_dir(self) -> None:
-        if self._busy:
+        if self._busy or self._prompt_active:
             return
         self.settings.output_dir = None
         self._set_output_display(str(default_output_dir()))
@@ -835,16 +1032,27 @@ class OptimiserFrame(ttk.Frame):
     def _on_skip_checks_toggled(self) -> None:
         if not self.skip_checks_var.get():
             return
-        ok = messagebox.askokcancel(
-            "Skip verification checks?",
+        if self._busy:
+            self.skip_checks_var.set(False)
+            return
+
+        def on_answer(choice: str) -> None:
+            if choice != "off":
+                self.skip_checks_var.set(False)
+
+        started = self._begin_inline_prompt(
+            "Skip verification checks?\n\n"
             "Checks compare the new file with the original and look for "
             "problems. With checks off the file is saved without them, so "
             "look over the optimised PDF yourself before you use it. "
             "Checks stay off until you switch them back on.\n\n"
             "Switch checks off?",
-            icon=messagebox.WARNING,
+            [("cancel", "Cancel"), ("off", "Switch checks off")],
+            default="cancel",
+            escape="cancel",
+            on_answer=on_answer,
         )
-        if not ok:
+        if not started:
             self.skip_checks_var.set(False)
 
     def _on_auto_opt_toggled(self) -> None:
@@ -857,14 +1065,23 @@ class OptimiserFrame(ttk.Frame):
         )
 
     def _reset_tally(self) -> None:
-        if not messagebox.askyesno(
-            "Reset total",
-            "Set the total saved back to zero?",
-        ):
+        if self._busy:
             return
-        self.settings.reset_tally()
-        save_settings(self.settings)
-        self._refresh_tally()
+
+        def on_answer(choice: str) -> None:
+            if choice != "reset":
+                return
+            self.settings.reset_tally()
+            save_settings(self.settings)
+            self._refresh_tally()
+
+        self._begin_inline_prompt(
+            "Reset total\n\nSet the total saved back to zero?",
+            [("cancel", "Cancel"), ("reset", "Reset")],
+            default="cancel",
+            escape="cancel",
+            on_answer=on_answer,
+        )
 
     def enable_drop(self) -> bool:
         """Accept dropped PDFs on the window. Returns False if drop is unavailable."""
@@ -895,6 +1112,9 @@ class OptimiserFrame(ttk.Frame):
 
     def handle_dropped(self, dropped: list[str]) -> None:
         """Take one dropped PDF; with several files, use the first readable PDF."""
+        if self._prompt_active:
+            self._log_line("Please answer the current prompt first.")
+            return
         if self._busy:
             self._log_line("Please wait until the current file is finished.")
             return
@@ -912,75 +1132,38 @@ class OptimiserFrame(ttk.Frame):
         """Ask on the Tk main thread what to do about a name already in use."""
         answer: queue.Queue[ClashChoice] = queue.Queue(maxsize=1)
         root = self.winfo_toplevel()
-        win_holder: list[tk.Toplevel] = []
-        closed = {"done": False}
 
-        def _close_dialog() -> None:
-            closed["done"] = True
-            for win in win_holder:
-                try:
-                    win.destroy()
-                except tk.TclError:
-                    pass
+        def _put(choice: ClashChoice) -> None:
+            if not answer.full():
+                answer.put(choice)
 
         def _show() -> None:
-            if closed["done"] or self._cancel.is_set():
-                if not answer.full():
-                    answer.put(ClashChoice.CANCEL)
+            if self._cancel.is_set() or answer.full():
+                _put(ClashChoice.CANCEL)
                 return
-            win = tk.Toplevel(root)
-            win_holder.append(win)
-            win.title("File already exists")
-            win.transient(root)
-            win.resizable(False, False)
-            win.configure(bg=C_WINDOW)
-            frame = ttk.Frame(win, padding=16)
-            frame.pack(fill=tk.BOTH, expand=True)
-            ttk.Label(
-                frame,
-                text=(
-                    f"{existing.name} is already in the save folder. "
-                    "What would you like to do?"
-                ),
-                wraplength=420,
-                justify=tk.LEFT,
-            ).pack(fill=tk.X, pady=(0, 12))
-            row = ttk.Frame(frame)
-            row.pack(fill=tk.X)
-
-            def _pick(choice: ClashChoice):
-                def _go(_event=None) -> None:
-                    if not answer.full():
-                        answer.put(choice)
-                    win.destroy()
-
-                return _go
-
-            cancel_btn = ttk.Button(row, text="Cancel", command=_pick(ClashChoice.CANCEL))
-            cancel_btn.pack(side=tk.RIGHT, padx=(8, 0))
-            both_btn = ttk.Button(
-                row, text="Keep both", command=_pick(ClashChoice.KEEP_BOTH)
+            started = self._begin_inline_prompt(
+                "File already exists\n\n"
+                f"{existing.name} is already in the save folder. "
+                "What would you like to do?",
+                [
+                    (ClashChoice.CANCEL, "Cancel"),
+                    (ClashChoice.KEEP_BOTH, "Keep both"),
+                    (ClashChoice.OVERWRITE, "Overwrite"),
+                ],
+                default=ClashChoice.KEEP_BOTH,
+                escape=ClashChoice.CANCEL,
+                on_answer=_put,
             )
-            both_btn.pack(side=tk.RIGHT, padx=(8, 0))
-            ttk.Button(
-                row, text="Overwrite", command=_pick(ClashChoice.OVERWRITE)
-            ).pack(side=tk.RIGHT)
-            win.protocol("WM_DELETE_WINDOW", _pick(ClashChoice.CANCEL))
-            win.bind("<Escape>", _pick(ClashChoice.CANCEL))
-            both_btn.focus_set()
-            win.grab_set()
-            if closed["done"] or self._cancel.is_set():
-                _close_dialog()
-                if not answer.full():
-                    answer.put(ClashChoice.CANCEL)
+            if not started:
+                try:
+                    root.after(100, _show)
+                except tk.TclError:
+                    pass
 
         root.after(0, _show)
         while True:
             if self._cancel.is_set():
-                try:
-                    root.after(0, _close_dialog)
-                except tk.TclError:
-                    _close_dialog()
+                self._schedule_dismiss_prompt_owned_by(_put)
                 return ClashChoice.CANCEL
             try:
                 return answer.get(timeout=0.25)
@@ -1002,7 +1185,7 @@ class OptimiserFrame(ttk.Frame):
             self._run_queue()
 
     def _open_files(self) -> None:
-        if self._busy:
+        if self._busy or self._prompt_active:
             return
         path = filedialog.askopenfilename(
             title="Choose a PDF drawing set",
@@ -1026,54 +1209,41 @@ class OptimiserFrame(ttk.Frame):
         self._cancel.set()
 
     def _ask_continue_locked(self, name: str) -> bool:
-        """Show the encrypted-file dialog on the Tk main thread (worker calls this)."""
+        """Show the encrypted-file prompt on the Tk main thread (worker calls this)."""
         global _PENDING_ENCRYPT_PROMPT
         answer: queue.Queue[_EncryptPromptChoice] = queue.Queue(maxsize=1)
         _PENDING_ENCRYPT_PROMPT = answer
         root = self.winfo_toplevel()
 
+        def _put(choice: _EncryptPromptChoice) -> None:
+            if not answer.full():
+                answer.put(choice)
+
         def _show() -> None:
-            win = tk.Toplevel(root)
-            win.title("This file is encrypted")
-            win.transient(root)
-            win.resizable(False, False)
-            win.configure(bg=C_WINDOW)
-            frame = ttk.Frame(win, padding=16)
-            frame.pack(fill=tk.BOTH, expand=True)
-            body = (
+            if self._cancel.is_set() or answer.full():
+                _put("skip")
+                return
+            started = self._begin_inline_prompt(
+                "This file is encrypted\n\n"
                 f"{name} is encrypted. The original will not be changed. "
                 "Only continue if you own this file or have permission to make an "
-                "optimised copy."
+                "optimised copy.",
+                [("skip", "Skip"), ("continue", "Continue")],
+                default="skip",
+                escape="skip",
+                on_answer=_put,
             )
-            ttk.Label(frame, text=body, wraplength=420, justify=tk.LEFT).pack(
-                fill=tk.X, pady=(0, 12)
-            )
-            row = ttk.Frame(frame)
-            row.pack(fill=tk.X)
-
-            def _skip(_event=None) -> None:
-                if not answer.full():
-                    answer.put("skip")
-                win.destroy()
-
-            def _continue() -> None:
-                if not answer.full():
-                    answer.put("continue")
-                win.destroy()
-
-            skip_btn = ttk.Button(row, text="Skip", command=_skip)
-            skip_btn.pack(side=tk.RIGHT, padx=(8, 0))
-            cont_btn = ttk.Button(row, text="Continue", command=_continue)
-            cont_btn.pack(side=tk.RIGHT)
-            win.protocol("WM_DELETE_WINDOW", _skip)
-            win.bind("<Escape>", _skip)
-            skip_btn.focus_set()
-            win.grab_set()
+            if not started:
+                try:
+                    root.after(100, _show)
+                except tk.TclError:
+                    pass
 
         root.after(0, _show)
         try:
             while True:
                 if self._cancel.is_set():
+                    self._schedule_dismiss_prompt_owned_by(_put)
                     return False
                 try:
                     choice = answer.get(timeout=0.25)
@@ -1254,6 +1424,7 @@ class OptimiserFrame(ttk.Frame):
         self.btn_cancel.configure(state=tk.NORMAL)
         self.btn_optimise.configure(state=tk.DISABLED)
         self._refresh_clear_list_button()
+        self._refresh_busy_controls()
         preset = self.preset_var.get()
         skip_checks = bool(self.skip_checks_var.get())
         out_dir = self._output_dir()
@@ -1298,13 +1469,9 @@ class OptimiserFrame(ttk.Frame):
                     root.after(0, ui)
 
                 try:
-                    try:
-                        out_dir.mkdir(parents=True, exist_ok=True)
-                    except OSError:
-                        raise _SaveFolderError(
-                            f"Could not use the save folder {out_dir}. "
-                            "Choose another folder and try again."
-                        )
+                    folder_error = validate_output_dir(out_dir)
+                    if folder_error is not None:
+                        raise _SaveFolderError(folder_error)
                     picked = resolve_output(path, out_dir, self._ask_name_clash)
                     if picked is None:
                         root.after(
@@ -1404,6 +1571,7 @@ class OptimiserFrame(ttk.Frame):
         self.btn_cancel.configure(state=tk.DISABLED)
         self._refresh_optimize_button()
         self._refresh_clear_list_button()
+        self._refresh_busy_controls()
         self.card_status_var.set("")
         self._active_row_iid = None
 
@@ -1434,7 +1602,7 @@ class OptimiserFrame(ttk.Frame):
                 f"{name}: {_fmt_size_log(r.bytes_in)} -> {_fmt_size_log(r.bytes_out)} "
                 f"({r.percent_saved:.1f}% saved) in {r.seconds:.1f} s"
             )
-            self._log_line(f"  Saved to {r.out_path}")
+            self._log_line(f"  Saved to {redact_path(str(r.out_path))}")
             if skipped_checks:
                 self._log_line(SKIP_CHECKS_REMINDER)
             skip_line = linework_skip_user_line(r.details.get("cadcomp") or {})
@@ -1475,6 +1643,12 @@ class OptimiserFrame(ttk.Frame):
 def _on_app_exit() -> None:
     if _MAIN_UI is not None:
         _MAIN_UI._cancel.set()
+        dismiss = getattr(_MAIN_UI, "_dismiss_inline_prompt", None)
+        if callable(dismiss):
+            try:
+                dismiss()
+            except Exception:
+                pass
     _resolve_pending_encrypt_prompt(skip=True)
     terminate_active_cadcomp_pool()
     terminate_active_frozen_worker()

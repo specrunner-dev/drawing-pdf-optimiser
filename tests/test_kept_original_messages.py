@@ -8,8 +8,10 @@ import pytest
 
 from drawing_pdf_optimiser import pipeline
 from drawing_pdf_optimiser.errors import (
+    _generic_message,
     format_kept_original_result,
     kept_original_reason,
+    user_message,
     while_step_message,
 )
 from drawing_pdf_optimiser.pipeline import OptimiseResult
@@ -151,3 +153,39 @@ def test_encrypt_save_failure_message_is_plain(locked_pdf_path, tmp_path, monkey
     assert "pikepdf" not in line.lower()
     assert "lxml" not in line.lower()
     assert "while preparing the finished file" in line.lower()
+
+
+def test_on_screen_messages_redact_network_paths_but_keep_local_ones():
+    bs = chr(92)
+    unc = bs * 2 + "srv" + bs + "share" + bs + "out folder"
+    token = bs * 2 + "<network-folder>"
+    built_msg = (
+        f"The save folder {token} could not be written to "
+        "(Access is denied). Choose another folder and try again."
+    )
+    shown = while_step_message("saving the finished file", built_msg)
+    assert shown == built_msg
+
+    local = "C:" + bs + "Users" + bs + "me" + bs + "out"
+    local_msg = (
+        f"The save folder {local} could not be used because a file is "
+        "already there instead of a folder."
+    )
+    shown_local = while_step_message("saving the finished file", local_msg)
+    assert local in shown_local
+
+    exc = RuntimeError("boom")
+    exc.dpo_step = "saving the finished file"  # type: ignore[attr-defined]
+    exc._dpo_log_path = unc + bs + "drawing-pdf-optimiser.log"  # type: ignore[attr-defined]
+    generic = _generic_message(exc)
+    assert "srv" not in generic
+    assert "<network-folder>" in generic
+
+    exc._dpo_log_path = local + bs + "drawing-pdf-optimiser.log"  # type: ignore[attr-defined]
+    generic_local = _generic_message(exc)
+    assert local in generic_local
+
+    limit_exc = ValueError(f"the limit is 5 for {bs * 2}srv{bs}share{bs}f.pdf")
+    shown_limit = user_message(limit_exc)
+    assert "srv" not in shown_limit
+    assert "<network-folder>" in shown_limit

@@ -81,6 +81,53 @@ def _log_text(frame) -> str:
     return frame.log.get("1.0", tk.END)
 
 
+def _click_prompt_button(frame, label: str) -> None:
+    for widget in frame._prompt_buttons_row.winfo_children():
+        if widget.cget("text") == label:
+            widget.invoke()
+            return
+    raise AssertionError(f"prompt button {label!r} not found")
+
+
+def _prompt_key(frame, sequence: str) -> None:
+    button = frame._prompt_buttons[frame._prompt_default]
+    button.focus_force()
+    frame.update_idletasks()
+    button.event_generate(sequence)
+
+
+def _wait_until(frame, pred, timeout=10) -> bool:
+    root = frame.winfo_toplevel()
+    deadline = time.monotonic() + timeout
+
+    def check() -> None:
+        if pred() or time.monotonic() > deadline:
+            root.quit()
+        else:
+            root.after(50, check)
+
+    root.after(50, check)
+    root.mainloop()
+    return bool(pred())
+
+
+def _prompt_key_and_wait(frame, sequence: str, pred, timeout=10) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return
+        _prompt_key(frame, sequence)
+        if _wait_until(frame, pred, timeout=1.0):
+            return
+    raise AssertionError(f"prompt did not answer to {sequence}")
+
+
+def _pump_until_prompt(frame, timeout=10) -> None:
+    frame.winfo_toplevel().deiconify()
+    _pump(frame, lambda: frame._prompt_active, timeout=timeout)
+    assert frame._prompt_active
+
+
 def _pump(frame, until, timeout=180):
     """Run the Tk main loop (the worker thread needs it) until ``until()`` is true."""
     root = frame.winfo_toplevel()
@@ -132,31 +179,39 @@ def test_reset_to_default_folder(app, tmp_path, monkeypatch):
 
 def test_skip_checks_is_off_by_default_and_warns_when_switched_on(app, monkeypatch):
     assert app.skip_checks_var.get() is False
-    seen = []
-    monkeypatch.setattr(
-        gui.messagebox, "askokcancel", lambda title, msg, **kw: seen.append(msg) or True
-    )
     app.skip_checks_var.set(True)
     app._on_skip_checks_toggled()
+    assert app._prompt_active
+    message = app._prompt_var.get()
+    assert "look over the optimised PDF" in message
+    assert "Checks stay off until you switch them back on." in message
+    assert "Switch checks off?" in message
+    assert "for this run" not in message
+    assert "\u2014" not in message
+    _click_prompt_button(app, "Switch checks off")
     assert app.skip_checks_var.get() is True
-    assert seen and "look over the optimised PDF" in seen[0]
-    assert "Checks stay off until you switch them back on." in seen[0]
-    assert "Switch checks off?" in seen[0]
-    assert "for this run" not in seen[0]
-    assert "\u2014" not in seen[0]
+    assert not app._prompt_active
 
 
 def test_declining_the_warning_switches_it_back_off(app, monkeypatch):
-    monkeypatch.setattr(gui.messagebox, "askokcancel", lambda *a, **kw: False)
     app.skip_checks_var.set(True)
     app._on_skip_checks_toggled()
+    _click_prompt_button(app, "Cancel")
+    assert app.skip_checks_var.get() is False
+
+
+def test_skip_checks_prompt_escape_behaves_like_cancel(app):
+    app.skip_checks_var.set(True)
+    app._on_skip_checks_toggled()
+    _pump_until_prompt(app)
+    _prompt_key_and_wait(app, "<Escape>", lambda: not app._prompt_active)
     assert app.skip_checks_var.get() is False
 
 
 def test_skip_checks_stays_on_for_the_session_only(app, tmp_path, monkeypatch):
-    monkeypatch.setattr(gui.messagebox, "askokcancel", lambda *a, **kw: True)
     app.skip_checks_var.set(True)
     app._on_skip_checks_toggled()
+    _click_prompt_button(app, "Switch checks off")
     app._finish_busy()
     assert app.skip_checks_var.get() is True
     path = tmp_path / "settings" / "settings.json"
@@ -166,11 +221,9 @@ def test_skip_checks_stays_on_for_the_session_only(app, tmp_path, monkeypatch):
 
 
 def test_switching_off_needs_no_warning(app, monkeypatch):
-    monkeypatch.setattr(
-        gui.messagebox, "askokcancel", lambda *a, **kw: pytest.fail("no warning")
-    )
     app.skip_checks_var.set(False)
     app._on_skip_checks_toggled()
+    assert not app._prompt_active
 
 
 def test_drop_one_pdf(app, tmp_path):
@@ -259,11 +312,12 @@ def test_tally_and_reset(app, monkeypatch, tmp_path):
     app._finish_file_result(r, "File 1 of 1")
     assert app.tally_var.get() == "Measured savings from completed runs: 6.0 MB"
     assert load_settings().total_saved_bytes == 6_000_000
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **kw: False)
     app._reset_tally()
+    assert app._prompt_active
+    _click_prompt_button(app, "Cancel")
     assert app.settings.total_saved_bytes == 6_000_000
-    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **kw: True)
     app._reset_tally()
+    _click_prompt_button(app, "Reset")
     assert app.tally_var.get() == "Measured savings from completed runs: 0.0 MB"
     assert load_settings().total_saved_bytes == 0
 
@@ -363,7 +417,7 @@ def test_unusable_save_folder_gives_a_plain_message(
     assert "Choose another folder" in _log_text(app)
 
 
-def test_name_clash_dialog_closes_when_cancelled(app):
+def test_name_clash_prompt_closes_when_cancelled(app):
     result: dict = {"choice": None, "error": None}
     existing = Path("taken-optimised.pdf")
 
@@ -373,35 +427,271 @@ def test_name_clash_dialog_closes_when_cancelled(app):
         except Exception as exc:
             result["error"] = exc
 
-    thread = threading.Thread(target=worker)
+    thread = threading.Thread(target=worker, daemon=True)
     thread.start()
-
-    def dialog_up() -> bool:
-        root = app.winfo_toplevel()
-        return any(
-            isinstance(w, tk.Toplevel) and w.winfo_exists() for w in root.winfo_children()
-        )
-
-    _pump(app, dialog_up, timeout=10)
+    _pump_until_prompt(app)
     app._cancel.set()
 
-    def dialog_gone() -> bool:
-        root = app.winfo_toplevel()
-        leftover = [
-            w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()
-        ]
-        return result["choice"] is not None and not leftover
+    def prompt_gone() -> bool:
+        return result["choice"] is not None and not app._prompt_active
 
-    _pump(app, dialog_gone, timeout=10)
+    _pump(app, prompt_gone, timeout=10)
     thread.join(timeout=5)
     assert result["error"] is None
     assert result["choice"] is ClashChoice.CANCEL
+    assert app._prompt_panel.winfo_manager() == ""
     leftover = [
         w
         for w in app.winfo_toplevel().winfo_children()
         if isinstance(w, tk.Toplevel) and w.winfo_exists()
     ]
     assert leftover == []
+
+
+@pytest.mark.parametrize(
+    "label,expected",
+    [
+        ("Overwrite", ClashChoice.OVERWRITE),
+        ("Keep both", ClashChoice.KEEP_BOTH),
+        ("Cancel", ClashChoice.CANCEL),
+    ],
+)
+def test_name_clash_prompt_buttons(app, label, expected):
+    result: dict = {"choice": None, "error": None}
+
+    def worker() -> None:
+        try:
+            result["choice"] = app._ask_name_clash(Path("taken-optimised.pdf"))
+        except Exception as exc:
+            result["error"] = exc
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    _pump_until_prompt(app)
+    _click_prompt_button(app, label)
+    thread.join(timeout=10)
+    assert result["error"] is None
+    assert result["choice"] == expected
+    assert not app._prompt_active
+
+
+def test_name_clash_prompt_escape_is_cancel(app):
+    result: dict = {"choice": None, "error": None}
+
+    def worker() -> None:
+        try:
+            result["choice"] = app._ask_name_clash(Path("taken-optimised.pdf"))
+        except Exception as exc:
+            result["error"] = exc
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    _pump_until_prompt(app)
+    _prompt_key_and_wait(
+        app, "<Escape>", lambda: result["choice"] is not None, timeout=10
+    )
+    thread.join(timeout=10)
+    assert result["error"] is None
+    assert result["choice"] is ClashChoice.CANCEL
+
+
+def test_encrypted_prompt_buttons_and_keys(app):
+    class _Outcome:
+        pass
+
+    def run_ask(click_label: str | None = None, key_name: str | None = None):
+        outcome = _Outcome()
+        outcome.value = None
+        outcome.error = None
+
+        def worker() -> None:
+            try:
+                outcome.value = app._ask_continue_locked("secret.pdf")
+            except Exception as exc:
+                outcome.error = exc
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        _pump_until_prompt(app)
+        if click_label is not None:
+            _click_prompt_button(app, click_label)
+        if key_name is not None:
+            _prompt_key_and_wait(
+                app, key_name, lambda: outcome.value is not None, timeout=10
+            )
+        thread.join(timeout=10)
+        assert outcome.error is None
+        assert not app._prompt_active
+        return outcome.value
+
+    assert run_ask("Continue") is True
+    assert run_ask("Skip") is False
+    assert run_ask(key_name="<Escape>") is False
+    assert run_ask(key_name="<Return>") is False
+
+
+def test_encrypted_prompt_cancel_dismisses_panel(app):
+    result: dict = {"value": None}
+
+    def worker() -> None:
+        result["value"] = app._ask_continue_locked("secret.pdf")
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    _pump_until_prompt(app)
+    app._cancel.set()
+    _pump(app, lambda: result["value"] is False and not app._prompt_active, timeout=10)
+    thread.join(timeout=5)
+    assert result["value"] is False
+    assert app._prompt_panel.winfo_manager() == ""
+
+
+def test_only_one_inline_prompt_at_a_time(app):
+    app.settings.total_saved_bytes = 1234
+    app._reset_tally()
+    assert app._prompt_active
+    assert str(app.btn_add_pdf.cget("state")) == "disabled"
+    started = app._begin_inline_prompt(
+        "Second prompt",
+        [("ok", "OK")],
+        default="ok",
+        escape="ok",
+        on_answer=lambda _v: None,
+    )
+    assert started is False
+    _click_prompt_button(app, "Cancel")
+    assert app.settings.total_saved_bytes == 1234
+    assert str(app.btn_add_pdf.cget("state")) == str(tk.NORMAL)
+
+
+def test_prompt_panel_buttons_mapped_at_minimum_size(app):
+    root = app.winfo_toplevel()
+    root.minsize(640, 520)
+    root.geometry("640x520")
+    app._cancel.clear()
+    result: dict = {"value": None}
+
+    def worker() -> None:
+        result["value"] = app._ask_continue_locked("secret.pdf")
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    _pump_until_prompt(app)
+    root.update_idletasks()
+    root.update()
+    assert app._prompt_panel.winfo_ismapped()
+    assert app._prompt_panel.winfo_height() > 0
+    for btn in app._prompt_buttons.values():
+        assert btn.winfo_ismapped(), btn.cget("text")
+        assert btn.winfo_height() > 0
+    _click_prompt_button(app, "Skip")
+    thread.join(timeout=10)
+    assert result["value"] is False
+
+
+def test_prompt_enter_activates_focused_button(app):
+    app._cancel.clear()
+    result: dict = {"value": None}
+
+    def worker() -> None:
+        result["value"] = app._ask_continue_locked("secret.pdf")
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    _pump_until_prompt(app)
+    root = app.winfo_toplevel()
+    continue_btn = app._prompt_buttons["continue"]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        continue_btn.focus_force()
+        root.update_idletasks()
+        root.update()
+        if str(root.focus_get()) == str(continue_btn):
+            break
+    assert str(root.focus_get()) == str(continue_btn)
+    continue_btn.event_generate("<Return>")
+    _pump(app, lambda: result["value"] is not None, timeout=10)
+    thread.join(timeout=5)
+    assert result["value"] is True
+
+
+def test_run_controls_disabled_while_busy(app):
+    app._busy = True
+    app._refresh_busy_controls()
+    assert str(app.btn_reset_tally.cget("state")) == "disabled"
+    assert str(app.skip_checks_box.cget("state")) == "disabled"
+    app._reset_tally()
+    assert not app._prompt_active
+    app._finish_busy()
+    assert str(app.btn_reset_tally.cget("state")) == "normal"
+    assert str(app.skip_checks_box.cget("state")) == "normal"
+
+
+def test_prompt_hide_keeps_run_controls_disabled_while_busy(app):
+    app._busy = True
+    started = app._begin_inline_prompt(
+        "Working prompt",
+        [("ok", "OK")],
+        default="ok",
+        escape="ok",
+        on_answer=lambda _v: None,
+    )
+    assert started
+    _click_prompt_button(app, "OK")
+    assert str(app.btn_reset_tally.cget("state")) == "disabled"
+    assert str(app.skip_checks_box.cget("state")) == "disabled"
+    app._finish_busy()
+
+
+def test_worker_prompt_queues_behind_user_prompt(app):
+    app._cancel.clear()
+    app.winfo_toplevel().deiconify()
+    app._reset_tally()
+    assert app._prompt_active
+    assert app._prompt_var.get().startswith("Reset total")
+    result: dict = {"value": None}
+
+    def worker() -> None:
+        result["value"] = app._ask_continue_locked("secret.pdf")
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    _wait_until(app, lambda: False, timeout=1)
+    assert result["value"] is None
+    assert app._prompt_var.get().startswith("Reset total")
+    _click_prompt_button(app, "Cancel")
+    _pump(
+        app,
+        lambda: app._prompt_var.get().startswith("This file is encrypted"),
+        timeout=10,
+    )
+    assert app._prompt_active
+    _click_prompt_button(app, "Continue")
+    thread.join(timeout=10)
+    assert result["value"] is True
+
+
+def test_worker_prompt_waiting_unblocks_on_cancel(app):
+    app._cancel.clear()
+    app.winfo_toplevel().deiconify()
+    app._reset_tally()
+    assert app._prompt_active
+    result: dict = {"value": None}
+
+    def worker() -> None:
+        result["value"] = app._ask_continue_locked("secret.pdf")
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    _wait_until(app, lambda: False, timeout=1)
+    assert result["value"] is None
+    app._cancel.set()
+    thread.join(timeout=10)
+    assert result["value"] is False
+    assert app._prompt_active
+    assert app._prompt_var.get().startswith("Reset total")
+    _click_prompt_button(app, "Cancel")
+    app._cancel.clear()
 
 
 def test_startup_cleans_stale_temp_files_in_the_save_folder(tmp_path, monkeypatch):
@@ -567,6 +857,83 @@ def test_prepare_log_for_export_caps_to_last_megabyte():
     assert len(out.encode("utf-8")) <= gui.LOG_EXPORT_MAX_BYTES + len(
         gui.LOG_TRUNCATED_PREFIX.encode()
     ) + 50
+
+
+def test_copy_log_button_copies_redacted_log(app, tmp_path, monkeypatch):
+    home = tmp_path / "copy_home_secret"
+    home.mkdir()
+    log_secret = tmp_path / "log_secret_dir"
+    _set_profile_dir(monkeypatch, home)
+    monkeypatch.setenv("DPO_LOG_DIR", str(log_secret))
+    unc = chr(92) * 2 + "fileserver" + chr(92) + "drawings" + chr(92) + "plan.pdf"
+    app.log.configure(state=tk.NORMAL)
+    app.log.delete("1.0", tk.END)
+    app.log.insert(
+        "1.0",
+        f"Saved to {home}/drawings/plan.pdf\n"
+        f"Network {unc}\n"
+        f"Log folder {log_secret}/drawing-pdf-optimiser.log\n",
+    )
+    app.log.configure(state=tk.DISABLED)
+    clipped: list[str] = []
+    monkeypatch.setattr(
+        tk.Toplevel, "clipboard_clear", lambda self: None
+    )
+    monkeypatch.setattr(
+        tk.Toplevel,
+        "clipboard_append",
+        lambda self, text, **kw: clipped.append(text),
+    )
+    app._show_log_dialog()
+    root = app.winfo_toplevel()
+    dialogs = [
+        w for w in root.winfo_children() if isinstance(w, tk.Toplevel)
+    ]
+    assert dialogs
+    try:
+        copy_btn = None
+        stack = list(dialogs[0].winfo_children())
+        while stack:
+            widget = stack.pop()
+            if isinstance(widget, gui.ttk.Button) and widget.cget("text") == "Copy log":
+                copy_btn = widget
+                break
+            stack.extend(widget.winfo_children())
+        assert copy_btn is not None
+        copy_btn.invoke()
+    finally:
+        for dialog in dialogs:
+            if dialog.winfo_exists():
+                dialog.destroy()
+    assert clipped
+    copied = clipped[0]
+    assert "copy_home_secret" not in copied
+    assert "fileserver" not in copied
+    assert "log_secret_dir" not in copied
+    assert "plan.pdf" in copied
+
+
+def test_log_widget_is_capped(app, monkeypatch):
+    monkeypatch.setattr(gui, "LOG_WIDGET_MAX_CHARS", 300)
+    for i in range(30):
+        app._log_line(f"line {i} " + "x" * 20)
+    content = app.log.get("1.0", tk.END)
+    assert "line 29" in content
+    assert "line 0 " not in content
+    assert len(content) <= 300 + 40
+
+
+def test_choosing_a_file_as_save_folder_is_rejected(app, tmp_path, monkeypatch):
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **kw: str(blocker))
+    shown: list[str] = []
+    monkeypatch.setattr(
+        gui.messagebox, "showerror", lambda title, msg, **kw: shown.append(msg)
+    )
+    app._choose_output_dir()
+    assert app.settings.output_dir is None
+    assert shown and "instead of a folder" in shown[0]
 
 
 def test_drop_stops_at_first_valid_pdf_without_statting_later(app, tmp_path, monkeypatch):

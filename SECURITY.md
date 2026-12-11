@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | --------| ---------- |
-| 1.0.x | Yes |
+| 1.1.x | Yes |
 
 ## Reporting a vulnerability
 
@@ -14,5 +14,5 @@ Email security issues to SpecRunner through the contact details on [specrunner.c
 
 - Processing is local. PDFs are not uploaded by this app.
 - Dependencies are pinned in `requirements-lock.txt` for reproducible CI builds.
-- Visual checks render in an isolated child process with a timeout and a pixel budget.
-- Benchmark downloads are limited to NSW Planning Portal hosts listed in `scripts/download_benchmarks.py`.
+- Visual checks compare the optimised file with the original before it is saved.
+- Benchmark downloads are limited to NSW Planning Portal hosts.

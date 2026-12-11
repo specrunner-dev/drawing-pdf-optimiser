@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
 
+from .run_log import redact_path
 from .settings import APP_FOLDER_NAME
 
 
@@ -78,7 +80,66 @@ def is_same_file(a: str | os.PathLike, b: str | os.PathLike) -> bool:
             return os.path.samefile(a, b)
     except OSError:
         pass
-    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    if os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b)):
+        return True
+    try:
+        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(
+            str(Path(b).resolve())
+        )
+    except (OSError, RuntimeError):
+        return False
+
+
+def _reason_text(exc: OSError) -> str:
+    return exc.strerror or str(exc)
+
+
+def validate_output_dir(out_dir: str | os.PathLike) -> str | None:
+    """Check a save folder can be used, creating it if needed.
+
+    Returns a plain error message stating the real reason (with any network
+    path redacted), or None when the folder exists (or was created) and can
+    be written to. A folder reached through a link is fine when the link
+    leads to a folder; a file, or a link to a file, in the folder's place
+    is not.
+    """
+    folder = Path(out_dir)
+    display = redact_path(str(folder))
+    if os.path.lexists(folder) and not folder.is_dir():
+        if folder.is_symlink() and not folder.exists():
+            return (
+                f"The save folder {display} could not be used because the name "
+                "is a link pointing to a file or folder that does not exist. "
+                "Remove the link or choose another folder and try again."
+            )
+        return (
+            f"The save folder {display} could not be used because a file is "
+            "already there instead of a folder. Choose another folder and try again."
+        )
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return (
+            f"Could not create the save folder {display} ({_reason_text(exc)}). "
+            "Choose another folder and try again."
+        )
+    if not folder.is_dir():
+        return (
+            f"The save folder {display} could not be used because a file is "
+            "already there instead of a folder. Choose another folder and try again."
+        )
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=".dpo-write-check-", suffix=".tmp", dir=str(folder), delete=True
+        ):
+            pass
+    except OSError as exc:
+        return (
+            f"The save folder {display} could not be written to "
+            f"({_reason_text(exc)}). Choose another folder and try again, or "
+            "check you have permission to write there."
+        )
+    return None
 
 
 def keep_both_path(wanted: Path) -> Path:
@@ -86,7 +147,7 @@ def keep_both_path(wanted: Path) -> Path:
     n = 2
     while True:
         candidate = wanted.with_name(f"{wanted.stem} ({n}){wanted.suffix}")
-        if not candidate.exists():
+        if not os.path.lexists(candidate):
             return candidate
         n += 1
 
@@ -109,7 +170,7 @@ def resolve_output(
     wanted name is the original itself, a numbered name is used instead.
     """
     wanted = Path(out_dir) / output_file_name(in_path)
-    if not wanted.exists():
+    if not os.path.lexists(wanted):
         return wanted, False
     if is_same_file(wanted, in_path):
         return keep_both_path(wanted), False

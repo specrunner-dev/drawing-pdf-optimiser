@@ -57,6 +57,10 @@ def _profile_prefixes() -> list[str]:
         raw.append(str(Path.home()))
     except (OSError, RuntimeError):
         pass
+    return _prefixes_from(raw)
+
+
+def _prefixes_from(raw: list[str]) -> list[str]:
     prefixes: list[str] = []
     seen: set[str] = set()
     for item in raw:
@@ -77,18 +81,86 @@ def _profile_prefixes() -> list[str]:
     return prefixes
 
 
+def _redaction_prefixes() -> list[str]:
+    raw = _profile_prefixes()
+    override = os.environ.get("DPO_LOG_DIR", "").strip()
+    if override:
+        raw = raw + _prefixes_from([override])
+    raw.sort(key=len, reverse=True)
+    return raw
+
+
+_UNC_HOST = r"(?:\[[^\]\s\"'<>]{1,64}+\]|[^\s\\/\"'<>|:*?\[]+)"
+_UNC_BACKSLASH_PATH = re.compile(
+    r"(?<!\\)(?<![\w:])\\{2,}(?:\?\\(?i:UNC)\\)?" + _UNC_HOST + r"[^\r\n]*"
+)
+_UNC_SLASH_PATH = re.compile(r"(?<![\w:/])//" + _UNC_HOST + r"/[^\r\n]*")
+_FILE_UNC_PATH = re.compile(
+    r"(?<![\w])file:(?://|////)" + _UNC_HOST + r"(?=$|[/\s\"'`,)\};])[^\r\n]*",
+    re.IGNORECASE,
+)
+_NETWORK_VALUE_PREFIX = re.compile(
+    r"(?:\\{2,}(?:\?\\(?i:UNC)\\)?|//|file:(?://|////))" + _UNC_HOST,
+    re.IGNORECASE,
+)
+_QUOTED_NETWORK = re.compile(
+    r"(?P<quote>'|\")(?=" + _NETWORK_VALUE_PREFIX.pattern + r")[^\r\n]*(?P=quote)",
+    re.IGNORECASE,
+)
+_NETWORK_TOKEN = r"\\<network-folder>"
+
+
+def redact_path(path: str) -> str:
+    """Replace a network path value with the token; local paths stay unchanged."""
+    if _NETWORK_VALUE_PREFIX.match(path):
+        return _NETWORK_TOKEN
+    return path
+
+
+def _quoted_network_token(match: re.Match[str]) -> str:
+    quote = match.group("quote")
+    return f"{quote}{_NETWORK_TOKEN}{quote}"
+
+
+def redact_network_paths(text: str) -> str:
+    """Redact network paths in free text.
+
+    A quoted string whose content starts with a network prefix is redacted
+    whole, up to the last matching quote on the line. An unquoted network
+    path is redacted to the end of the line.
+    Messages built by the app should redact path values with redact_path
+    before formatting instead of relying on this.
+    """
+    text = _QUOTED_NETWORK.sub(_quoted_network_token, text)
+    text = _FILE_UNC_PATH.sub(lambda _m: _NETWORK_TOKEN, text)
+    text = _UNC_BACKSLASH_PATH.sub(lambda _m: _NETWORK_TOKEN, text)
+    text = _UNC_SLASH_PATH.sub(lambda _m: _NETWORK_TOKEN, text)
+    return text
+
+
+def redact_exception_paths(text: str, exc: BaseException) -> str:
+    """Redact network paths in exception text, preferring filename attributes."""
+    for attr in ("filename", "filename2"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, str) and value:
+            text = text.replace(value, redact_path(value))
+    return redact_network_paths(text)
+
+
 def redact_user_paths(text: str) -> str:
-    """Replace the user's profile folder with a token in text written to the log."""
+    """Replace profile and log folders, and UNC network paths, with tokens."""
     token = _profile_token()
     flags = re.IGNORECASE if sys.platform == "win32" else 0
-    for prefix in _profile_prefixes():
+    for prefix in _redaction_prefixes():
         variants = {prefix, prefix.replace("\\", "/"), prefix.replace("/", "\\")}
         for variant in sorted(variants, key=len, reverse=True):
             if not variant:
                 continue
-            pattern = re.compile(re.escape(variant) + r"(?=$|[\\/\"'\s:,])", flags)
+            pattern = re.compile(
+                re.escape(variant) + r"(?=$|[\\/\"'\s:,;\]\)}])", flags
+            )
             text = pattern.sub(token, text)
-    return text
+    return redact_network_paths(text)
 
 
 def _is_symlink(path: Path) -> bool:
@@ -128,14 +200,16 @@ def _trim(path: Path) -> None:
         size = os.fstat(fd).st_size
         if size <= MAX_LOG_BYTES:
             return
-        os.lseek(fd, 0, os.SEEK_SET)
+        keep = MAX_LOG_BYTES // 2
+        os.lseek(fd, max(0, size - keep), os.SEEK_SET)
         data = b""
-        while True:
-            chunk = os.read(fd, 1024 * 1024)
+        remaining = size - max(0, size - keep)
+        while remaining > 0:
+            chunk = os.read(fd, min(1024 * 1024, remaining))
             if not chunk:
                 break
             data += chunk
-        data = data[-MAX_LOG_BYTES // 2 :]
+            remaining -= len(chunk)
         cut = data.find(b"\n=== ")
         data = data[cut + 1 :] if cut >= 0 else data
         os.lseek(fd, 0, os.SEEK_SET)
@@ -168,8 +242,7 @@ def log_failure(
         path = log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S %z")
-        body = redact_user_paths(
-            "\n".join(
+        joined = "\n".join(
                 [
                     f"=== {stamp}",
                     f"step: {step}",
@@ -184,8 +257,8 @@ def log_failure(
                     ),
                     "",
                 ]
-            )
         )
+        body = redact_user_paths(redact_exception_paths(joined, exc))
         fd = _open_log_fd(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
         try:
             with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as fh:
@@ -194,7 +267,10 @@ def log_failure(
         finally:
             if fd >= 0:
                 os.close(fd)
-        _trim(path)
+        try:
+            _trim(path)
+        except Exception:
+            pass
     except Exception:
         return None
     try:

@@ -626,7 +626,7 @@ def run_image_step(
     return {
         "target_ppi": target_ppi,
         "resampled": int(counts.get("resampled", 0)),
-        "masks_dropped": int(mask_counts.get("drop-flat", 0)),
+        "masks_dropped": int(mask_counts.get("drop-flat", 0)) if drop_flat_masks else 0,
         "counts": dict(counts),
         "mask_counts": dict(mask_counts),
     }

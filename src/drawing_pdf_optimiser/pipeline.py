@@ -29,7 +29,7 @@ from .errors import (
 )
 from .fallback import restore_original_pages
 from .guards import check_input_size
-from .outputs import is_same_file
+from .outputs import is_same_file, validate_output_dir
 from .images import run_image_step
 from .stream_merge import run_stream_merge
 from .io_util import (
@@ -40,7 +40,7 @@ from .io_util import (
     file_identity,
 )
 from .presets import PRESETS, PresetName, normalise_preset
-from .run_log import log_failure
+from .run_log import log_failure, redact_exception_paths, redact_network_paths, redact_path
 from .verify_checks import verify_output
 from .visual_verify import (
     find_failing_pages,
@@ -125,7 +125,7 @@ def _cannot_open_message(
         "have it open. The original was not changed."
     )
     if path is not None:
-        text += f" Details were saved to {path}."
+        text += f" Details were saved to {redact_path(str(path))}."
     return text
 
 
@@ -230,7 +230,7 @@ def optimise(
             failure_step="opening the file",
             details={},
         )
-    if os.path.exists(out_path) and not overwrite:
+    if os.path.lexists(out_path) and not overwrite:
         fname = Path(out_path).name
         return OptimiseResult(
             success=False,
@@ -248,6 +248,24 @@ def optimise(
             ),
             verify_ok=False,
             failure_step="opening the file",
+            details={},
+        )
+
+    folder_error = validate_output_dir(Path(out_path).parent)
+    if folder_error is not None:
+        return OptimiseResult(
+            success=False,
+            kept_original=True,
+            in_path=in_path,
+            out_path=None,
+            preset=preset_key,
+            bytes_in=bytes_in,
+            bytes_out=None,
+            percent_saved=None,
+            seconds=time.monotonic() - t0,
+            message=folder_error,
+            verify_ok=False,
+            failure_step="saving the finished file",
             details={},
         )
 
@@ -384,7 +402,7 @@ def optimise(
                     "protection. The original was not changed."
                 )
                 if path is not None:
-                    detail += f" Details were saved to {path}."
+                    detail += f" Details were saved to {redact_path(str(path))}."
                 return OptimiseResult(
                     success=False,
                     kept_original=True,
@@ -442,7 +460,7 @@ def optimise(
                     "The new file did not pass checks. The original was not changed."
                 )
             )
-            msg = while_step_message("checking the finished file", raw)
+            msg = while_step_message("checking the finished file", redact_network_paths(raw))
             return OptimiseResult(
                 success=False,
                 kept_original=True,
@@ -467,7 +485,7 @@ def optimise(
                 },
             )
 
-        if os.path.exists(out_path) and not overwrite:
+        if os.path.lexists(out_path) and not overwrite:
             fname = Path(out_path).name
             return OptimiseResult(
                 success=False,
@@ -534,16 +552,28 @@ def optimise(
                 percent_saved=None,
                 seconds=time.monotonic() - t0,
                 message=(
-                    f"Could not replace {fname}. If it is open in another program, "
-                    "close it and try again."
+                    f"Could not save {fname}. It may be open in another program, "
+                    "or you may not have permission to write there. Close it "
+                    "there, check the folder, and try again."
                 ),
                 verify_ok=verify_ok,
                 failure_step=step,
                 fallback_pages=fallback_pages,
                 details={"version": __version__},
             )
-        except FileExistsError:
+        except FileExistsError as exc:
             fname = Path(out_path).name
+            if str(exc).startswith("Output already exists"):
+                exists_message = (
+                    f"A file called {fname} already exists. Existing files are never "
+                    "overwritten. Rename or move that file if you want to optimise again."
+                )
+            else:
+                reason = redact_exception_paths(exc.strerror or str(exc), exc)
+                exists_message = (
+                    f"Could not save {fname}. The save folder could not be used "
+                    f"({reason}). Choose another folder and try again."
+                )
             return OptimiseResult(
                 success=False,
                 kept_original=True,
@@ -554,10 +584,7 @@ def optimise(
                 bytes_out=bytes_out,
                 percent_saved=None,
                 seconds=time.monotonic() - t0,
-                message=(
-                    f"A file called {fname} already exists. Existing files are never "
-                    "overwritten. Rename or move that file if you want to optimise again."
-                ),
+                message=exists_message,
                 verify_ok=verify_ok,
                 failure_step=step,
                 fallback_pages=fallback_pages,

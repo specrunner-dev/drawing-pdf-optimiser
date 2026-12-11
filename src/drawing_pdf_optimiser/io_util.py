@@ -33,6 +33,15 @@ def is_protected_destination(
         os.path.abspath(dst)
     ):
         return True
+    try:
+        from pathlib import Path
+
+        if os.path.normcase(str(Path(protect).resolve())) == os.path.normcase(
+            str(Path(dst).resolve())
+        ):
+            return True
+    except (OSError, RuntimeError):
+        pass
     if os.path.exists(protect) and os.path.exists(dst):
         try:
             if os.path.samefile(protect, dst):

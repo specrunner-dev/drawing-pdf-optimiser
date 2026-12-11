@@ -1,6 +1,6 @@
 # Drawing PDF Optimiser
 
-A free, open-source Windows app that shrinks architectural drawing-set PDFs on your own PC. Nothing is uploaded, and no account is required.
+A free, open-source Windows app that shrinks architectural drawing-set PDFs on your own PC. Nothing is uploaded, and no account is required. Drawing PDF Optimiser is in private beta.
 
 Made by [SpecRunner](https://specrunner.co.nz). Publisher: SpecRunner Limited.
 
@@ -8,9 +8,11 @@ Made by [SpecRunner](https://specrunner.co.nz). Publisher: SpecRunner Limited.
 
 | Preset | What it does |
 |--------|----------------|
-| **Good** | Lossless tidy-up of vector linework, and compression. Images are left as they are. |
-| **Better** | Good plus a 0.01 mm grid snap, simpler dashed lines, and images above 375 ppi reduced to 300 ppi, including images that use masks. |
-| **Best** | Good plus a 0.02 mm grid snap, images above 250 ppi reduced to 200 ppi (JPEG quality 85), and unused flat masks removed when it is safe to do so. |
+| **High Quality** | Tidies vector linework and compresses the file. Images are left as they are. |
+| **Balanced** (default) | High Quality plus a 0.01 mm grid snap, simpler dashed lines, and images above 375 ppi reduced to 300 ppi, including images that use masks. |
+| **Smallest Size** | High Quality plus a 0.02 mm grid snap, images above 250 ppi reduced to 200 ppi (JPEG quality 85), and unused flat masks removed when it is safe to do so. |
+
+Balanced and Smallest Size change the images themselves to get files smaller, which can soften fine detail in photos and scans. Choose High Quality if you want the images left exactly as they are. On the command line the same presets are named `good`, `better` and `best`.
 
 In the desktop app the result is saved as `name-optimised.pdf` in your save folder, which starts as `Documents\Drawing PDF Optimiser\Optimised` and can be changed. The command line saves it next to the original. The original file is never overwritten. If a file with the same name is already in the save folder, the desktop app asks whether to overwrite it, keep both (the new one is named `name-optimised (2).pdf`) or cancel. If the same-named file is the original, the app automatically names the copy `name-optimised (2).pdf` rather than asking. The command line never overwrites existing files. If the result is not smaller, the original is kept. When checks are on, if the new file does not check out as a whole, the original is kept. When checks are on, if a page looks too different, or its text does not match, that page is left as the original in the new file, and the app lists those page numbers. If linework on a page cannot be processed, that linework is left as it is, and the app reports how many pages were skipped this way.
 
@@ -18,12 +20,12 @@ If a PDF needs a password to open, the app skips it and leaves the file unchange
 
 When checks are on, for sets of 24 pages or fewer, every page is checked against the original. For larger sets, a sample of pages is checked.
 
-On two measured test sets, Good saved about 38% on one set, and Best saved about 23.8% on another. These are examples only. Your results will vary.
+In prototype testing on 5 and 6 November 2026, a 96-sheet ArchiCAD set of about 33.1 MB came out about 38% smaller with High Quality, 48% smaller with Balanced and 50% smaller with Smallest Size. A second drawing set came out 23.8% smaller at the Smallest Size preset. These figures are prototype results from those test sets on those dates. They are not typical or guaranteed results, and your results will vary.
 
 ## How to use
 
 1. Open Drawing PDF Optimiser.
-2. Choose a preset: Good, Better or Best.
+2. Choose a preset: High Quality, Balanced (the default) or Smallest Size.
 3. Drag one PDF onto the window, or click **Open PDF...** and choose a file.
 4. Check the save folder, and click **Change...** if you want a different one. **Reset to default folder** takes you back to `Documents\Drawing PDF Optimiser\Optimised`. The app remembers your choice. The save folder can be a folder on this computer or a network folder, including a UNC path such as `\\server\share\folder`.
 5. Click **Optimise**.

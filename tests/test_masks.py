@@ -32,3 +32,18 @@ def test_image_step_drops_flat_mask(synthetic_masked_flat_pdf):
                     if o.get("/SMask") is None and o.get("/Filter") == pikepdf.Name.DCTDecode:
                         return
         pytest.fail("expected base image without SMask after flat drop")
+
+def test_image_step_does_not_report_dropped_masks_when_keeping(synthetic_masked_flat_pdf):
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "out.pdf")
+        stats = run_image_step(
+            str(synthetic_masked_flat_pdf), out, 100.0, drop_flat_masks=False
+        )
+        assert stats["masks_dropped"] == 0
+        with pikepdf.open(out) as pdf:
+            assert any(
+                isinstance(o, pikepdf.Stream)
+                and o.get("/Subtype") == pikepdf.Name.Image
+                and o.get("/SMask") is not None
+                for o in pdf.objects
+            )

@@ -4,6 +4,18 @@ from __future__ import annotations
 import errno
 
 
+def _redacted_exception_text(exc: BaseException) -> str:
+    from .run_log import redact_exception_paths
+
+    return redact_exception_paths(str(exc), exc)
+
+
+def _redacted_path(value: object) -> str:
+    from .run_log import redact_path
+
+    return redact_path(str(value))
+
+
 class OptimiseCancelled(Exception):
     """Optimise run was cancelled before completing."""
 
@@ -40,7 +52,7 @@ def user_message(exc: BaseException) -> str:
             "Compressing linework took too long on one page. The original was not changed."
         )
     if isinstance(exc, CadcompPoolSpawnStall):
-        detail = str(exc).strip()
+        detail = _redacted_exception_text(exc).strip()
         if detail:
             return (
                 f"Parallel linework compression stalled ({detail}). "
@@ -50,11 +62,11 @@ def user_message(exc: BaseException) -> str:
             "Parallel linework compression stalled. The original was not changed."
         )
     if isinstance(exc, PageContentTooLarge):
-        return str(exc)
+        return _redacted_exception_text(exc)
     from .content_limits import PageContentUnreadable
 
     if isinstance(exc, PageContentUnreadable):
-        return str(exc)
+        return _redacted_exception_text(exc)
     if isinstance(exc, OptimiseCancelled):
         return (
             "Cancelled. The original was not changed, and no output file was written."
@@ -72,7 +84,7 @@ def user_message(exc: BaseException) -> str:
             "elsewhere, and that you have permission."
         )
     if isinstance(exc, ValueError) and "limit is" in str(exc):
-        return str(exc)
+        return _redacted_exception_text(exc)
     text = str(exc).lower()
     if getattr(exc, "dpo_step", None):
         return _generic_message(exc)
@@ -102,6 +114,9 @@ _PRE_RUN_REASON_PREFIXES: tuple[str, ...] = (
     "The optimised copy cannot",
     "A file called",
     "Could not replace",
+    "Could not save",
+    "The save folder",
+    "Could not create the save folder",
     "Cancelled.",
 )
 
@@ -157,5 +172,5 @@ def _generic_message(exc: BaseException) -> str:
     text += " The original was not changed."
     log = getattr(exc, "_dpo_log_path", None)
     if log is not None:
-        text += f" Details were saved to {log}."
+        text += f" Details were saved to {_redacted_path(log)}."
     return text
