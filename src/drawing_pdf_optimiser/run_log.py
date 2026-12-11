@@ -90,13 +90,27 @@ def _redaction_prefixes() -> list[str]:
     return raw
 
 
+_UNC_HOST = r"(?:\[[^\]\s\"'<>]+\]|[^\s\\/\"'<>|:*?]+)"
 _UNC_BACKSLASH_PATH = re.compile(
-    r"(?<![\w\\:])\\{2,}[^\s\\/\"'<>|:*?]+(?:\\[^\r\n\"'`)\]};]*)?"
+    r"(?<!\\)(?<![\w:])\\{2,}" + _UNC_HOST + r"(?:\\[^\r\n\"'`)\};]*)?"
 )
 _UNC_SLASH_PATH = re.compile(
-    r"(?<![\w:/])//[^\s/\"'<>|:*?]+/[^\r\n\"'`)\]};]*"
+    r"(?<![\w:/])//" + _UNC_HOST + r"/[^\r\n\"'`)\};]*"
+)
+_FILE_UNC_PATH = re.compile(
+    r"(?<![\w])file:(?://|////)" + _UNC_HOST + r"(?=$|[/\s\"'`,)\};])"
+    r"(?:/[^\r\n\"'`)\};]*)?",
+    re.IGNORECASE,
 )
 _NETWORK_TOKEN = r"\\<network-folder>"
+
+
+def redact_network_paths(text: str) -> str:
+    """Replace UNC and file-URL network paths with a token; local paths stay."""
+    text = _FILE_UNC_PATH.sub(_NETWORK_TOKEN, text)
+    text = _UNC_BACKSLASH_PATH.sub(_NETWORK_TOKEN, text)
+    text = _UNC_SLASH_PATH.sub(_NETWORK_TOKEN, text)
+    return text
 
 
 def redact_user_paths(text: str) -> str:
@@ -112,9 +126,7 @@ def redact_user_paths(text: str) -> str:
                 re.escape(variant) + r"(?=$|[\\/\"'\s:,;\]\)}])", flags
             )
             text = pattern.sub(token, text)
-    text = _UNC_BACKSLASH_PATH.sub(_NETWORK_TOKEN, text)
-    text = _UNC_SLASH_PATH.sub(_NETWORK_TOKEN, text)
-    return text
+    return redact_network_paths(text)
 
 
 def _is_symlink(path: Path) -> bool:

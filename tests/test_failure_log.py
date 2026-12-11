@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
+import time
 from pathlib import Path
 
 import pikepdf
@@ -293,6 +294,60 @@ def test_redact_keeps_escaped_local_path_unchanged(monkeypatch, tmp_path):
     text = f"saving {local} now"
     out = run_log.redact_user_paths(text)
     assert local in out
+
+
+def test_redact_unc_path_with_spaces_and_brackets_leaves_no_tail(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    for tail in ("Client A", "Client [A]"):
+        unc = bs * 2 + "server" + bs + "share" + bs + tail + bs + "plan.pdf"
+        out = run_log.redact_user_paths(f"failed for {unc}")
+        assert "server" not in out
+        assert "share" not in out
+        assert "Client" not in out
+        assert "plan.pdf" not in out
+
+
+def test_redact_file_url_and_ipv6_unc_paths(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    network_cases = [
+        "file://server/share/My Project/plan set.pdf",
+        "file:////server/share/plan.pdf",
+        bs * 2 + "[fe80::1]" + bs + "share" + bs + "plan set.pdf",
+        "file://[fe80::1]/share/plan.pdf",
+        bs * 2 + "fe80--1.ipv6-literal.net" + bs + "share" + bs + "plan.pdf",
+        "file://fe80--1.ipv6-literal.net/share/plan.pdf",
+        "//[fe80::1]/share/plan.pdf",
+    ]
+    for text in network_cases:
+        out = run_log.redact_user_paths(text)
+        assert "<network-folder>" in out, text
+        assert "plan" not in out, text
+        assert "fe80" not in out, text
+    for local in ("file:///C:/Temp/x.pdf", "file:///home/user/x.pdf"):
+        assert run_log.redact_user_paths(local) == local
+
+
+def test_redact_long_backslash_run_is_fast(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for text in (chr(92) * 200_000, "/" * 200_000):
+        start = time.perf_counter()
+        out = run_log.redact_user_paths(text)
+        assert time.perf_counter() - start < 1.0
+        assert out == text
 
 
 def test_log_failure_still_reports_path_when_trimming_fails(monkeypatch, tmp_path):
