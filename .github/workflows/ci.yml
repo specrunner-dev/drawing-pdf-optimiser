@@ -299,6 +299,9 @@ jobs:
         run: |
           $locked = Join-Path $env:TEMP "dpo-ci-locked-smoke.pdf"
           $out = Join-Path $env:TEMP "dpo-ci-locked-smoke-out.pdf"
+          $logDir = Join-Path $env:TEMP "dpo-ci-log-success"
+          Remove-Item -LiteralPath $logDir -Recurse -Force -ErrorAction SilentlyContinue
+          $env:DPO_LOG_DIR = $logDir
           Remove-Item -LiteralPath $out -ErrorAction SilentlyContinue
           python scripts/ci_make_locked_smoke_pdf.py $locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -331,9 +334,55 @@ jobs:
             throw "Frozen smoke version mismatch (expected version=$expectedVer in: $smokeText)"
           }
           if (-not (Test-Path -LiteralPath $out)) { throw "Missing optimised output from frozen smoke" }
+          $logFile = Join-Path $logDir "drawing-pdf-optimiser.log"
+          if (-not (Test-Path -LiteralPath $logFile)) { throw "Missing app log from frozen smoke (expected one success line in $logFile)" }
+          $logText = Get-Content -LiteralPath $logFile -Raw
+          Write-Host $logText
+          $successLines = @($logText -split "`n" | Where-Object { $_ -match " success " })
+          if ($successLines.Count -ne 1) { throw "Expected exactly one success line in the app log, found $($successLines.Count)" }
+          if ($successLines[0] -notmatch "preset=good") { throw "Success line must name the preset (good): $($successLines[0])" }
+          if ($successLines[0] -notmatch "checks=on") { throw "Success line must say checks=on: $($successLines[0])" }
+          if ($successLines[0] -notmatch "version=$([regex]::Escape($expectedVer))") { throw "Success line must name version=$expectedVer : $($successLines[0])" }
           $inSize = (Get-Item -LiteralPath $locked).Length
           $outSize = (Get-Item -LiteralPath $out).Length
           if ($outSize -gt $inSize) { throw "Frozen smoke output grew ($outSize vs $inSize bytes)" }
+
+      - name: Frozen corrupt-PDF failure log smoke
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $corrupt = Join-Path $env:TEMP "dpo-ci-corrupt.pdf"
+          $out = Join-Path $env:TEMP "dpo-ci-corrupt-out.pdf"
+          $logDir = Join-Path $env:TEMP "dpo-ci-log-failure"
+          Remove-Item -LiteralPath $logDir -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $out -ErrorAction SilentlyContinue
+          $env:DPO_LOG_DIR = $logDir
+          [System.IO.File]::WriteAllBytes($corrupt, [System.Text.Encoding]::ASCII.GetBytes("%PDF-1.4`nthis is not a pdf at all`n"))
+          $exe = "dist/DrawingPDFOptimiserSpawnSmoke/DrawingPDFOptimiserSpawnSmoke.exe"
+          $stdoutLog = Join-Path $env:TEMP "dpo-frozen-corrupt-stdout.txt"
+          $stderrLog = Join-Path $env:TEMP "dpo-frozen-corrupt-stderr.txt"
+          Remove-Item -LiteralPath $stdoutLog, $stderrLog -ErrorAction SilentlyContinue
+          $argList = @(
+            "--dpo-frozen-optimise-smoke",
+            "--dpo-smoke-pdf=$corrupt",
+            "--dpo-smoke-out=$out"
+          )
+          $proc = Start-Process -FilePath $exe -ArgumentList $argList -PassThru -NoNewWindow `
+            -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+          $null = $proc.Handle
+          $proc.WaitForExit()
+          $stdoutText = if (Test-Path -LiteralPath $stdoutLog) { Get-Content -LiteralPath $stdoutLog -Raw } else { "" }
+          $stderrText = if (Test-Path -LiteralPath $stderrLog) { Get-Content -LiteralPath $stderrLog -Raw } else { "" }
+          Write-Host $stdoutText
+          Write-Host $stderrText
+          if ($proc.ExitCode -eq 0) { throw "Corrupt PDF smoke must fail (exit code was 0)" }
+          if (Test-Path -LiteralPath $out) { throw "Corrupt PDF smoke must not write an output file" }
+          $logFile = Join-Path $logDir "drawing-pdf-optimiser.log"
+          if (-not (Test-Path -LiteralPath $logFile)) { throw "Missing app log from corrupt PDF smoke (expected a failure entry in $logFile)" }
+          $logText = Get-Content -LiteralPath $logFile -Raw
+          Write-Host $logText
+          if ($logText -notmatch "step: opening the file") { throw "Failure log must name the step 'opening the file'" }
+          if ($logText -match " success ") { throw "Corrupt PDF run must not write a success line" }
 
       - name: Verify bundled licence files
         shell: pwsh
