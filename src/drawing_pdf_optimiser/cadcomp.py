@@ -243,9 +243,11 @@ def elide(instrs, state):
             emi.pop(key, None)
             i += 1; continue
         if op == 'gs':
-            for key in OPAQUE_GS_KEYS: des.pop(key, None)
+            # Flush first: a setter seen just before gs (a common ArchiCAD pattern) is
+            # still in effect when gs applies, so it must be emitted before the gs line.
+            # Only then forget the keys, so a later repeat is emitted again.
             flush(); res.append(line)
-            for key in OPAQUE_GS_KEYS: emi.pop(key, None)
+            for key in OPAQUE_GS_KEYS: des.pop(key, None); emi.pop(key, None)
             i += 1; continue
         if op in PATH_CON: pend.append(line)
         else: flush(); res.append(line)

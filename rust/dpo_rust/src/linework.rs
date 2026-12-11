@@ -215,10 +215,9 @@ pub(crate) fn elide<'a>(lines: &'a [PyBackedStr], ops: &[u8], st: ElideState<'a>
             i += 1; continue;
         }
         if op == O_GS {
-            for key in [2u8, 3, 4, 5, 6] { des.remove(key); }
             flush(&des, &mut emi, &mut pend, res);
             res.push(line);
-            for key in [2u8, 3, 4, 5, 6] { emi.remove(key); }
+            for key in [2u8, 3, 4, 5, 6] { des.remove(key); emi.remove(key); }
             i += 1; continue;
         }
         if is_path(op) { pend.push(line); } else { flush(&des, &mut emi, &mut pend, res); res.push(line); }

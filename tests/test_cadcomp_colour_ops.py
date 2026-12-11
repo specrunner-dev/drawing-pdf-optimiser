@@ -88,6 +88,27 @@ def test_truly_redundant_k_is_still_dropped():
     assert lines.count(BLACK_K_LINE) == 1
 
 
+def test_gs_keeps_pending_line_state_set_before_it():
+    # Real pattern from drawing files: stroke colour, width and miter limit are set,
+    # then gs runs before any painting. Those setters have not been emitted yet when
+    # gs is reached, so forgetting the keys before flushing would lose them and the
+    # stroke would render at the default width. They must come out before the gs line.
+    seq = [
+        ("0 0 0 1 K", "K"),
+        ("8 w", "w"),
+        ("4 M", "M"),
+        ("/GS0 gs", "gs"),
+        ("10 50 m", "m"),
+        ("190 50 l", "l"),
+        ("S", "S"),
+    ]
+    lines = _elide_py(seq)
+    assert "8 w" in lines
+    assert "4 M" in lines
+    assert lines.index("8 w") < lines.index("/GS0 gs")
+    assert lines.index("4 M") < lines.index("/GS0 gs")
+
+
 def test_gs_forgets_line_state_keys():
     # gs can set width, cap, join, miter limit and dash through an ExtGState, so a repeated
     # w after gs must be emitted even though the same w was set before gs.
@@ -125,6 +146,15 @@ ALL_UNIT_SEQS = (
     + list(STROKE_CASES.values())
     + [
         _fill_seq([]),
+        [
+            ("0 0 0 1 K", "K"),
+            ("8 w", "w"),
+            ("4 M", "M"),
+            ("/GS0 gs", "gs"),
+            ("10 50 m", "m"),
+            ("190 50 l", "l"),
+            ("S", "S"),
+        ],
         [
             ("2 w", "w"),
             ("10 10 m", "m"),
@@ -235,3 +265,44 @@ def test_third_box_stays_black_after_separation(tmp_path, monkeypatch, rust_flag
     # The regression: with the dropped k, box C took the Separation colour and was
     # almost white even though the content stream still said to fill a box there.
     assert _box_grey(dst, 155) < 80
+
+
+def _gs_pdf(path: Path) -> None:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(200, 100))
+    extgstate = pdf.make_indirect(pikepdf.Dictionary(CA=1, ca=1))
+    page.obj.Resources = pikepdf.Dictionary(
+        ExtGState=pikepdf.Dictionary(GS0=extgstate),
+        ProcSet=pikepdf.Array([pikepdf.Name.PDF]),
+    )
+    page.obj.Contents = pdf.make_stream(
+        b"q 0 0 0 1 K 8 w /GS0 gs 10 50 m 190 50 l S Q\n"
+    )
+    pdf.save(path)
+    pdf.close()
+
+
+def _dark_rows(path: Path, x: int) -> int:
+    img = _grey_pixels(path)
+    return sum(1 for y in range(img.height) if img.getpixel((x, y)) < 128)
+
+
+@pytest.mark.parametrize(
+    "rust_flag",
+    ["0", "1"],
+    ids=["python_elide", "rust_elide"],
+)
+def test_line_width_survives_gs_before_painting(tmp_path, monkeypatch, rust_flag):
+    if rust_flag == "1" and native.ext is None:
+        if os.environ.get("DPO_REQUIRE_RUST") == "1":
+            raise RuntimeError("DPO_REQUIRE_RUST=1 but the dpo_rust extension did not import")
+        pytest.skip("dpo_rust extension not installed")
+    monkeypatch.setenv("DPO_RUST", rust_flag)
+    monkeypatch.delenv("DPO_RUST_PIECES", raising=False)
+    src = tmp_path / "gs.pdf"
+    dst = tmp_path / "gs_out.pdf"
+    _gs_pdf(src)
+    # 8 pt line at scale 1 is 8 dark pixel rows; losing the pending 8 w left 1 row.
+    assert _dark_rows(src, 100) == 8
+    C.run_cadcomp(str(src), str(dst), elide=True, preset="good")
+    assert _dark_rows(dst, 100) == 8
