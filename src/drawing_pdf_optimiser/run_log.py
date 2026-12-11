@@ -103,8 +103,13 @@ _NETWORK_VALUE_PREFIX = re.compile(
     r"(?:\\{2,}(?:\?\\(?i:UNC)\\)?|//|file:(?://|////))" + _UNC_HOST,
     re.IGNORECASE,
 )
-_QUOTED_STRING = re.compile(r"'(?P<single>[^'\r\n]*)'|\"(?P<double>[^\"\r\n]*)\"")
+_QUOTED_NETWORK = re.compile(
+    r"(?P<quote>'|\")(?=" + _NETWORK_VALUE_PREFIX.pattern + r")[^\r\n]*(?P=quote)",
+    re.IGNORECASE,
+)
 _NETWORK_TOKEN = r"\\<network-folder>"
+
+
 def redact_path(path: str) -> str:
     """Replace a network path value with the token; local paths stay unchanged."""
     if _NETWORK_VALUE_PREFIX.match(path):
@@ -113,25 +118,20 @@ def redact_path(path: str) -> str:
 
 
 def _quoted_network_token(match: re.Match[str]) -> str:
-    content = match.group("single")
-    quote = "'"
-    if content is None:
-        content = match.group("double") or ""
-        quote = '"'
-    if _NETWORK_VALUE_PREFIX.match(content):
-        return f"{quote}{_NETWORK_TOKEN}{quote}"
-    return match.group(0)
+    quote = match.group("quote")
+    return f"{quote}{_NETWORK_TOKEN}{quote}"
 
 
 def redact_network_paths(text: str) -> str:
     """Redact network paths in free text.
 
     A quoted string whose content starts with a network prefix is redacted
-    whole. An unquoted network path is redacted to the end of the line.
+    whole, up to the last matching quote on the line. An unquoted network
+    path is redacted to the end of the line.
     Messages built by the app should redact path values with redact_path
     before formatting instead of relying on this.
     """
-    text = _QUOTED_STRING.sub(_quoted_network_token, text)
+    text = _QUOTED_NETWORK.sub(_quoted_network_token, text)
     text = _FILE_UNC_PATH.sub(lambda _m: _NETWORK_TOKEN, text)
     text = _UNC_BACKSLASH_PATH.sub(lambda _m: _NETWORK_TOKEN, text)
     text = _UNC_SLASH_PATH.sub(lambda _m: _NETWORK_TOKEN, text)

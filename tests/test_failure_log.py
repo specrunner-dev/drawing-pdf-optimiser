@@ -117,6 +117,17 @@ def test_unopenable_file_gets_its_own_message_and_a_log(tmp_path):
     assert "step: opening the file" in _log_text()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="backslash log dir is POSIX-only")
+def test_cannot_open_message_redacts_network_log_path(monkeypatch, tmp_path):
+    bs = chr(92)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DPO_LOG_DIR", bs * 2 + "srv" + bs + "share" + bs + "logs")
+    text = pipeline._cannot_open_message("in.pdf", 123, "good", OSError("cannot open"))
+    assert "Could not open this file" in text
+    assert "srv" not in text
+    assert "<network-folder>" in text
+
+
 def test_cancel_is_not_logged_as_a_failure(synthetic_vector_pdf, tmp_path):
     r = optimise(
         str(synthetic_vector_pdf),
@@ -384,6 +395,12 @@ def test_redact_long_backslash_run_is_fast(monkeypatch, tmp_path):
     out = run_log.redact_user_paths(share_paren)
     assert time.perf_counter() - start < 1.0
     assert "srv" not in out
+    quoted_repeat = ("'" + bs * 2 + "srv" + bs + "a' ") * 100_000
+    assert len(quoted_repeat) >= 1_000_000
+    start = time.perf_counter()
+    out = run_log.redact_user_paths(quoted_repeat)
+    assert time.perf_counter() - start < 1.0
+    assert "srv" not in out
 
 
 def test_redact_unquoted_unc_path_redacts_to_line_end(monkeypatch, tmp_path):
@@ -557,6 +574,37 @@ def test_redact_leaking_folder_names_in_free_text(monkeypatch, tmp_path):
         assert "srv" not in out and "nas" not in out, text
         for fragment in fragments:
             assert fragment not in out, (text, fragment)
+
+
+def test_redact_quoted_network_path_with_apostrophe(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    name = bs * 2 + "nas" + bs + "jobs" + bs + "St. Mary's School" + bs + "A-101 (issued).pdf"
+    doubled = name.replace(bs, bs * 2)
+    single_quoted = f"[WinError 5] Access is denied: '{doubled}'"
+    out = run_log.redact_user_paths(single_quoted)
+    assert "Mary" not in out
+    assert "School" not in out
+    assert "issued" not in out
+    assert "Access is denied" in out
+    exc = PermissionError(5, "Access is denied", name)
+    assert exc.filename == name
+    out = run_log.redact_exception_paths(single_quoted, exc)
+    assert "Mary" not in out
+    assert "issued" not in out
+    assert "Access is denied" in out
+    out = run_log.redact_exception_paths(f"failed: {name} because disk full", exc)
+    assert "Mary" not in out
+    assert "because disk full" in out
+    double_quoted = 'saved "' + doubled + '" ok'
+    out = run_log.redact_user_paths(double_quoted)
+    assert "Mary" not in out
+    assert "issued" not in out
+    assert "ok" in out
 
 
 def test_log_failure_still_reports_path_when_trimming_fails(monkeypatch, tmp_path):

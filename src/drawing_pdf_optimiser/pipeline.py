@@ -125,7 +125,7 @@ def _cannot_open_message(
         "have it open. The original was not changed."
     )
     if path is not None:
-        text += f" Details were saved to {path}."
+        text += f" Details were saved to {redact_path(str(path))}."
     return text
 
 
