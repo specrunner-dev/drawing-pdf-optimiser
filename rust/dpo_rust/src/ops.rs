@@ -39,6 +39,9 @@ pub(crate) const O_TJ2: u8 = 36;
 pub(crate) const O_QUOTE: u8 = 37;
 pub(crate) const O_DQUOTE: u8 = 38;
 pub(crate) const O_DO: u8 = 39;
+pub(crate) const O_COLF: u8 = 40;
+pub(crate) const O_COLS: u8 = 41;
+pub(crate) const O_GS: u8 = 42;
 pub(crate) const O_WCLIP: u8 = 10;
 pub(crate) const O_WCLIPS: u8 = 11;
 
@@ -51,6 +54,7 @@ pub(crate) fn opcode(s: &[u8]) -> u8 {
         b"K" => O_K, b"rg" => O_LRG, b"g" => O_LG, b"k" => O_LK, b"w" => O_W, b"J" => O_J,
         b"j" => O_LJ, b"M" => O_MM, b"d" => O_D, b"BT" => O_BT, b"ET" => O_ET,
         b"Tj" => O_TJ1, b"TJ" => O_TJ2, b"'" => O_QUOTE, b"\"" => O_DQUOTE, b"Do" => O_DO,
+        b"cs" | b"sc" | b"scn" => O_COLF, b"CS" | b"SC" | b"SCN" => O_COLS, b"gs" => O_GS,
         _ => O_OTHER,
     }
 }
