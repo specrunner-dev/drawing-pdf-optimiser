@@ -367,6 +367,11 @@ def test_redact_long_backslash_run_is_fast(monkeypatch, tmp_path):
     out = run_log.redact_user_paths(paren_heavy)
     assert time.perf_counter() - start < 1.0
     assert "srv" not in out
+    dots_heavy = bs * 2 + "srv" + bs + "share" + bs + ("a.b " * 50_000) + "plan"
+    start = time.perf_counter()
+    out = run_log.redact_user_paths(dots_heavy)
+    assert time.perf_counter() - start < 1.0
+    assert "srv" not in out
 
 
 def test_redact_unc_path_keeps_the_reason_after_it(monkeypatch, tmp_path):
@@ -458,6 +463,24 @@ def test_redact_unc_path_with_parenthesised_names(monkeypatch, tmp_path):
     assert "srv" not in out
     assert "(Access is denied)" in out
     assert "Choose another folder" in out
+    dotted_folder = bs * 2 + "srv" + bs + "share" + bs + "v1.2 drawings" + bs + "plan"
+    out = run_log.redact_user_paths(f"saved {dotted_folder}")
+    assert "srv" not in out
+    assert "drawings" not in out
+    assert bs + "plan" not in out
+    dotted_file = dotted_folder + ".pdf"
+    out = run_log.redact_user_paths(f"saved {dotted_file} because disk full")
+    assert "srv" not in out
+    assert "drawings" not in out
+    assert "because disk full" in out
+    client_folder = bs * 2 + "srv" + bs + "share" + bs + "Client (A)" + bs + "plan.pdf"
+    out = run_log.redact_user_paths(f"saved {client_folder}")
+    assert "srv" not in out
+    assert "Client" not in out
+    assert "plan.pdf" not in out
+    out = run_log.redact_user_paths(f"saved {client_folder} because disk full")
+    assert "Client" not in out
+    assert "because disk full" in out
 
 
 def test_log_failure_still_reports_path_when_trimming_fails(monkeypatch, tmp_path):

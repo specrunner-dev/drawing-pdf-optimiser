@@ -12,6 +12,7 @@ import stat
 import sys
 import time
 import traceback
+from bisect import bisect_left
 from pathlib import Path
 
 from .settings import APP_FOLDER_NAME
@@ -117,50 +118,91 @@ _REASON_PHRASES = (
 )
 
 
-def _paren_cut_index(path: str) -> int:
-    """First ' (' that starts a reason remark, not a folder or file name part.
+_REASON_MARKERS = (
+    " because",
+    " locked",
+    " access is denied",
+    " permission denied",
+    " the system cannot",
+    " winerror",
+    " errno",
+)
+
+
+def _paren_cut_candidates(path: str) -> list[int]:
+    """Indices of ' (' that start a reason remark, not a folder or file name part.
 
     A bracket only ends the path when a known OS reason phrase follows it, or
     when its closing bracket comes soon after with no path separator inside
     and no filename continuation (a backslash, slash, letter or extension)
     after it. Bounded lookahead keeps this linear on bracket-heavy text.
     """
+    cuts: list[int] = []
     start = 0
     while True:
         index = path.find(" (", start)
         if index == -1:
-            return len(path)
+            return cuts
         rest = path[index + 2 :]
         if rest[:24].lower().startswith(_REASON_PHRASES):
-            return index
-        close = rest.find(")", 0, 128)
-        if close != -1:
-            inside = rest[:close]
-            after_index = index + 2 + close + 1
-            after = path[after_index : after_index + 1]
-            continues = (
-                after in ("\\", "/")
-                or after.isalnum()
-                or _PATH_EXTENSION_END.match(path, after_index) is not None
-            )
-            if "\\" not in inside and "/" not in inside and not continues:
-                return index
+            cuts.append(index)
+        else:
+            close = rest.find(")", 0, 128)
+            if close != -1:
+                inside = rest[:close]
+                after_index = index + 2 + close + 1
+                after = path[after_index : after_index + 1]
+                continues = (
+                    after in ("\\", "/")
+                    or after.isalnum()
+                    or _PATH_EXTENSION_END.match(path, after_index) is not None
+                )
+                if "\\" not in inside and "/" not in inside and not continues:
+                    cuts.append(index)
         start = index + 1
 
 
 def _trim_path_tail(path: str) -> str:
-    """End a matched network path at the filename end, keeping any reason after it."""
-    cut = len(path)
+    """End a matched network path where the following text stops looking like a path.
+
+    Candidate endings come from separators, reason brackets and filename
+    extensions. A candidate is rejected when a path separator still follows
+    it before the next reason phrase or the end of the line, so folder names
+    containing dots, brackets or spaces stay hidden. Slash and marker
+    positions are collected in single passes, keeping this linear.
+    """
+    slashes = [i for i, ch in enumerate(path) if ch in "\\/"]
+    lowered = path.lower()
+    markers: list[int] = []
+    for marker in _REASON_MARKERS:
+        start = 0
+        while True:
+            index = lowered.find(marker, start)
+            if index == -1:
+                break
+            markers.append(index)
+            start = index + 1
+    markers.sort()
+
+    def continues(cut: int) -> bool:
+        marker_at = bisect_left(markers, cut)
+        end = markers[marker_at] if marker_at < len(markers) else len(path)
+        slash_at = bisect_left(slashes, cut)
+        return slash_at < len(slashes) and slashes[slash_at] < end
+
+    candidates: list[int] = []
     for separator in _PATH_TAIL_SEPARATORS:
-        index = path.find(separator)
-        if index != -1:
-            cut = min(cut, index)
-    cut = min(cut, _paren_cut_index(path))
-    trimmed = path[:cut]
-    match = _PATH_EXTENSION_END.search(trimmed)
-    if match is not None:
-        trimmed = trimmed[: match.end()]
-    return trimmed
+        start = 0
+        while True:
+            index = path.find(separator, start)
+            if index == -1:
+                break
+            candidates.append(index)
+            start = index + 1
+    candidates.extend(_paren_cut_candidates(path))
+    candidates.extend(match.end() for match in _PATH_EXTENSION_END.finditer(path))
+    cut = min((c for c in candidates if not continues(c)), default=len(path))
+    return path[:cut]
 
 
 def _network_token(match: re.Match[str]) -> str:
