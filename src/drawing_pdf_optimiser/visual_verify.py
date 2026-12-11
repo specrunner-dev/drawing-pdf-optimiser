@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import multiprocessing as mp
 import os
@@ -45,6 +46,7 @@ _TLS_FROZEN_WORKER = threading.local()
 _PAGE_SIZE_CACHE_MAX = 8
 _PageSizeCacheKey = tuple[str, int, int]
 _PAGE_SIZE_CACHE: dict[_PageSizeCacheKey, list[tuple[float, float, float]]] = {}
+_LOG = logging.getLogger(__name__)
 
 
 def last_frozen_worker_pid() -> int | None:
@@ -360,8 +362,12 @@ def _resources_have_font(resources) -> bool:
 
 # A page scan stops at the first text hit and never examines more than this many
 # XObjects in one resources dictionary, so a page with thousands of XObjects
-# cannot make the scan quadratic in pages times XObjects.
+# cannot make the scan quadratic in pages times XObjects. Across a whole file
+# the scan also stops after this many XObject examinations in total; pages past
+# the budget are treated as carrying no form XObject text (a direct font on the
+# page is still seen, and the sample spread does not depend on the scan alone).
 _TEXT_FONT_SCAN_MAX_XOBJECTS = 200
+_TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS = 20_000
 
 
 def _resources_cache_key(resources):
@@ -375,18 +381,18 @@ def _resources_cache_key(resources):
     return None
 
 
-def _resources_have_text_font(resources, cache: dict) -> bool:
+def _resources_have_text_font(resources, cache: dict, budget: dict) -> bool:
     """Font in these resources or in a form XObject under them (capped, cached)."""
     key = _resources_cache_key(resources) if resources is not None else None
     if key is not None and key in cache:
         return cache[key]
-    result = _scan_resources_for_font(resources)
+    result = _scan_resources_for_font(resources, budget)
     if key is not None:
         cache[key] = result
     return result
 
 
-def _scan_resources_for_font(resources) -> bool:
+def _scan_resources_for_font(resources, budget: dict) -> bool:
     if _resources_have_font(resources):
         return True
     try:
@@ -395,16 +401,20 @@ def _scan_resources_for_font(resources) -> bool:
         xobjects = None
     if xobjects is None:
         return False
+    examined = 0
+    # Walk keys lazily and fetch each value only when examined: listing every
+    # value up front costs a wrapper per XObject even when the scan stops at 200.
     try:
-        values = xobjects.values()
+        keys = iter(xobjects)
     except Exception:
         return False
-    examined = 0
-    for value in values:
-        if examined >= _TEXT_FONT_SCAN_MAX_XOBJECTS:
+    for key in keys:
+        if examined >= _TEXT_FONT_SCAN_MAX_XOBJECTS or budget["left"] <= 0:
             break
         examined += 1
+        budget["left"] -= 1
         try:
+            value = xobjects.get(key)
             if value.get("/Subtype") == pikepdf.Name.Form and _resources_have_font(
                 value.get("/Resources")
             ):
@@ -414,25 +424,27 @@ def _scan_resources_for_font(resources) -> bool:
     return False
 
 
-def _page_has_text(page, cache: dict) -> bool:
+def _page_has_text(page, cache: dict, budget: dict) -> bool:
     try:
         resources = page.Resources
     except Exception:
         return False
-    return _resources_have_text_font(resources, cache)
+    return _resources_have_text_font(resources, cache, budget)
 
 
 def text_page_numbers(pdf_path: str) -> list[int]:
     """1-based numbers of pages whose resources (or a form XObject) carry a font.
 
     Identical indirect resources shared by many pages are scanned once. The cache
-    lives for this one call, keyed by object identity inside the opened file.
+    lives for this one call, keyed by object identity inside the opened file, and
+    the XObject scan has a total work budget across all pages in the call.
     """
     out: list[int] = []
     cache: dict = {}
+    budget = {"left": _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS}
     with pikepdf.open(pdf_path) as pdf:
         for i, page in enumerate(pdf.pages):
-            if _page_has_text(page, cache):
+            if _page_has_text(page, cache, budget):
                 out.append(i + 1)
     return out
 
@@ -1416,10 +1428,12 @@ _TEXT_INK_MIN_REF_PX = 30
 _TEXT_INK_MIN_LOSS_PX = 15
 _TEXT_INK_MIN_PRESERVED = 0.4
 # Caps that keep a hostile or broken rect list from turning the ink check into the
-# slowest step of the run. Over a cap the page fails closed (falls back to the
-# original page) rather than spending unbounded time on box arithmetic.
+# slowest step of the run. Over a cap the ink check is skipped for that page (the
+# pixel and displacement checks still decide), because dense drawing pages carry
+# far more than 5000 text rects and must not fall back for that alone.
 _TEXT_INK_MAX_RECTS = 5000
 _TEXT_INK_MAX_AREA_FACTOR = 4
+_TEXT_INK_MAX_RAW_RECTS = 50_000
 
 
 def _integral_image(mask: np.ndarray) -> np.ndarray:
@@ -1448,8 +1462,10 @@ def _text_ink_lost(
 
     Ink masks are built once per page and summed box by box through integral
     images, so each rect costs O(1) regardless of its area. Boxes are deduped in
-    pixels and capped (count and total area); over a cap, or on a non-finite
-    value, the page fails closed.
+    pixels and capped (count and total area): over a cap the ink check is skipped
+    for that page and the pixel and displacement checks decide, so a dense page
+    is never failed for its rect count alone. A non-finite value still fails the
+    page closed.
     """
     if not isinstance(payload, dict) or ref.shape != cand.shape:
         return False
@@ -1478,7 +1494,12 @@ def _text_ink_lost(
     seen: set[tuple[int, int, int, int]] = set()
     total_area = 0
     max_area = _TEXT_INK_MAX_AREA_FACTOR * height * width
+    raw_seen = 0
     for rect in rects:
+        raw_seen += 1
+        if raw_seen > _TEXT_INK_MAX_RAW_RECTS:
+            _LOG.debug("text ink check skipped: rect list over raw cap %s", _TEXT_INK_MAX_RAW_RECTS)
+            return False
         if not isinstance(rect, (list, tuple)) or len(rect) != 4:
             return True
         left, bottom, right, top = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
@@ -1495,10 +1516,12 @@ def _text_ink_lost(
             continue
         seen.add(box)
         if len(seen) > _TEXT_INK_MAX_RECTS:
-            return True
+            _LOG.debug("text ink check skipped: %s rects over cap %s", len(seen), _TEXT_INK_MAX_RECTS)
+            return False
         total_area += (x1 - x0) * (y1 - y0)
         if total_area > max_area:
-            return True
+            _LOG.debug("text ink check skipped: rect area over cap %sx page area", _TEXT_INK_MAX_AREA_FACTOR)
+            return False
         boxes.append(box)
     if not boxes:
         return False
