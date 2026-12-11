@@ -57,6 +57,10 @@ def _profile_prefixes() -> list[str]:
         raw.append(str(Path.home()))
     except (OSError, RuntimeError):
         pass
+    return _prefixes_from(raw)
+
+
+def _prefixes_from(raw: list[str]) -> list[str]:
     prefixes: list[str] = []
     seen: set[str] = set()
     for item in raw:
@@ -77,17 +81,39 @@ def _profile_prefixes() -> list[str]:
     return prefixes
 
 
+def _redaction_prefixes() -> list[str]:
+    raw = _profile_prefixes()
+    override = os.environ.get("DPO_LOG_DIR", "").strip()
+    if override:
+        raw = raw + _prefixes_from([override])
+    raw.sort(key=len, reverse=True)
+    return raw
+
+
+_UNC_BACKSLASH_PATH = re.compile(
+    r"\\{2,}[^\s\\/\"'<>|,;\]\)]+(?:\\[^\s\"'<>|,;\]\)]*)?"
+)
+_UNC_SLASH_PATH = re.compile(
+    r"(?<![\w:])//[^\s/\"'<>|,;\]\)]+/[^\s\"'<>|,;\]\)]*"
+)
+_NETWORK_TOKEN = r"\\<network-folder>"
+
+
 def redact_user_paths(text: str) -> str:
-    """Replace the user's profile folder with a token in text written to the log."""
+    """Replace profile and log folders, and UNC network paths, with tokens."""
     token = _profile_token()
     flags = re.IGNORECASE if sys.platform == "win32" else 0
-    for prefix in _profile_prefixes():
+    for prefix in _redaction_prefixes():
         variants = {prefix, prefix.replace("\\", "/"), prefix.replace("/", "\\")}
         for variant in sorted(variants, key=len, reverse=True):
             if not variant:
                 continue
-            pattern = re.compile(re.escape(variant) + r"(?=$|[\\/\"'\s:,])", flags)
+            pattern = re.compile(
+                re.escape(variant) + r"(?=$|[\\/\"'\s:,;\]\)}])", flags
+            )
             text = pattern.sub(token, text)
+    text = _UNC_BACKSLASH_PATH.sub(_NETWORK_TOKEN, text)
+    text = _UNC_SLASH_PATH.sub(_NETWORK_TOKEN, text)
     return text
 
 
@@ -128,14 +154,16 @@ def _trim(path: Path) -> None:
         size = os.fstat(fd).st_size
         if size <= MAX_LOG_BYTES:
             return
-        os.lseek(fd, 0, os.SEEK_SET)
+        keep = MAX_LOG_BYTES // 2
+        os.lseek(fd, max(0, size - keep), os.SEEK_SET)
         data = b""
-        while True:
-            chunk = os.read(fd, 1024 * 1024)
+        remaining = size - max(0, size - keep)
+        while remaining > 0:
+            chunk = os.read(fd, min(1024 * 1024, remaining))
             if not chunk:
                 break
             data += chunk
-        data = data[-MAX_LOG_BYTES // 2 :]
+            remaining -= len(chunk)
         cut = data.find(b"\n=== ")
         data = data[cut + 1 :] if cut >= 0 else data
         os.lseek(fd, 0, os.SEEK_SET)
@@ -194,7 +222,10 @@ def log_failure(
         finally:
             if fd >= 0:
                 os.close(fd)
-        _trim(path)
+        try:
+            _trim(path)
+        except Exception:
+            pass
     except Exception:
         return None
     try:

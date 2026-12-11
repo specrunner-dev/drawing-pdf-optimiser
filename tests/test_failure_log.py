@@ -224,3 +224,51 @@ def test_new_log_file_is_only_for_the_current_user(monkeypatch, tmp_path):
     path = run_log.log_failure("starting the run", RuntimeError("x"))
     assert path is not None
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_redact_covers_unc_log_dir_and_parenthesis_boundary(monkeypatch, tmp_path):
+    home = tmp_path / "home_secret"
+    home.mkdir()
+    log_secret = tmp_path / "log_secret_dir"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("DPO_LOG_DIR", str(log_secret))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    unc = bs * 2 + "fileserver" + bs + "drawings" + bs + "plan.pdf"
+    fwd_unc = "//fileserver/share/plan.pdf"
+    text = (
+        f"home ({home}) unc {unc} fwd {fwd_unc} "
+        f"logdir {log_secret}/drawing-pdf-optimiser.log "
+        "see https://example.com/a/b"
+    )
+    out = run_log.redact_user_paths(text)
+    assert str(home) not in out
+    assert "fileserver" not in out
+    assert str(log_secret) not in out
+    assert "example.com" in out
+
+
+def test_log_failure_redacts_unc_paths_in_the_error(monkeypatch, tmp_path):
+    monkeypatch.setenv("DPO_LOG_DIR", str(tmp_path / "logs"))
+    bs = chr(92)
+    unc = bs * 2 + "secretserver" + bs + "share" + bs + "plan.pdf"
+    exc = RuntimeError(f"failed at {unc}")
+    path = run_log.log_failure("saving the finished file", exc)
+    assert path is not None
+    text = path.read_text(encoding="utf-8")
+    assert "secretserver" not in text
+    assert "failed at" in text
+
+
+def test_log_failure_still_reports_path_when_trimming_fails(monkeypatch, tmp_path):
+    monkeypatch.setenv("DPO_LOG_DIR", str(tmp_path / "logs"))
+
+    def boom(_path):
+        raise OSError("trim unavailable")
+
+    monkeypatch.setattr(run_log, "_trim", boom)
+    exc = RuntimeError("trim boom")
+    path = run_log.log_failure("saving the finished file", exc)
+    assert path is not None
+    assert "trim boom" in path.read_text(encoding="utf-8")

@@ -102,6 +102,9 @@ _PRE_RUN_REASON_PREFIXES: tuple[str, ...] = (
     "The optimised copy cannot",
     "A file called",
     "Could not replace",
+    "Could not save",
+    "The save folder",
+    "Could not create the save folder",
     "Cancelled.",
 )
 

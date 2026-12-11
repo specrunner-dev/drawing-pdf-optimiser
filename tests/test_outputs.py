@@ -391,3 +391,153 @@ def test_failed_overwrite_leaves_the_old_output(tmp_path):
     if r.success:
         pytest.skip("this tiny file did get smaller")
     assert out.read_bytes() == b"old output"
+
+
+def _symlink_to(target, link):
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create a symlink here")
+
+
+def test_validate_output_dir_creates_a_missing_folder(tmp_path):
+    from drawing_pdf_optimiser.outputs import validate_output_dir
+
+    wanted = tmp_path / "deep" / "out"
+    assert validate_output_dir(wanted) is None
+    assert wanted.is_dir()
+    assert list(wanted.iterdir()) == []
+
+
+def test_validate_output_dir_rejects_a_file_in_its_place(tmp_path):
+    from drawing_pdf_optimiser.outputs import validate_output_dir
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    message = validate_output_dir(blocker)
+    assert message is not None
+    assert "instead of a folder" in message
+    assert "Choose another folder" in message
+    nested = validate_output_dir(blocker / "sub")
+    assert nested is not None
+    assert "Choose another folder" in nested
+
+
+def test_validate_output_dir_follows_a_link_to_a_folder(tmp_path):
+    from drawing_pdf_optimiser.outputs import validate_output_dir
+
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    _symlink_to(real, link)
+    assert validate_output_dir(link) is None
+
+
+def test_validate_output_dir_rejects_a_link_to_a_file(tmp_path):
+    from drawing_pdf_optimiser.outputs import validate_output_dir
+
+    real_file = tmp_path / "real.pdf"
+    real_file.write_bytes(b"x")
+    link = tmp_path / "link"
+    _symlink_to(real_file, link)
+    message = validate_output_dir(link)
+    assert message is not None
+    assert "instead of a folder" in message
+
+
+def test_keep_both_skips_a_dangling_link(tmp_path):
+    src = tmp_path / "Plans.pdf"
+    src.write_bytes(b"x")
+    wanted = tmp_path / "Plans-optimised.pdf"
+    wanted.write_bytes(b"old")
+    dangling = tmp_path / "Plans-optimised (2).pdf"
+    _symlink_to(tmp_path / "missing-target.pdf", dangling)
+    assert keep_both_path(wanted) == tmp_path / "Plans-optimised (3).pdf"
+
+
+def test_resolve_output_treats_a_dangling_link_as_taken(tmp_path):
+    src = tmp_path / "Plans.pdf"
+    src.write_bytes(b"x")
+    wanted = tmp_path / "Plans-optimised.pdf"
+    _symlink_to(tmp_path / "missing-target.pdf", wanted)
+    got = resolve_output(str(src), tmp_path, lambda _p: ClashChoice.KEEP_BOTH)
+    assert got == (tmp_path / "Plans-optimised (2).pdf", False)
+
+
+def test_atomic_copy_refuses_a_dangling_link_without_touching_its_target(tmp_path):
+    from drawing_pdf_optimiser.io_util import atomic_copy_file
+
+    src = tmp_path / "new.pdf"
+    src.write_bytes(b"new")
+    target = tmp_path / "missing-target.pdf"
+    link = tmp_path / "out.pdf"
+    _symlink_to(target, link)
+    with pytest.raises(FileExistsError):
+        atomic_copy_file(str(src), str(link))
+    assert not target.exists()
+    assert link.is_symlink()
+
+
+def test_optimise_rejects_an_output_folder_that_is_a_file(tmp_path, compressible_pdf):
+    src = tmp_path / "Plans.pdf"
+    src.write_bytes(compressible_pdf.read_bytes())
+    before = src.read_bytes()
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    r = optimise(str(src), str(blocker / "Plans-optimised.pdf"), preset="good")
+    assert not r.success
+    assert "instead of a folder" in r.message
+    assert src.read_bytes() == before
+
+
+def test_optimise_refuses_to_overwrite_the_input_through_a_link(
+    tmp_path, compressible_pdf
+):
+    src = tmp_path / "Plans.pdf"
+    src.write_bytes(compressible_pdf.read_bytes())
+    before = src.read_bytes()
+    link = tmp_path / "Plans-optimised.pdf"
+    _symlink_to(src, link)
+    r = optimise(str(src), str(link), preset="good", overwrite=True, verify=False)
+    assert not r.success
+    assert r.message == PROTECTED_ORIGINAL_MESSAGE
+    assert src.read_bytes() == before
+
+
+def test_save_permission_error_states_the_real_reason(
+    tmp_path, compressible_pdf, monkeypatch
+):
+    from drawing_pdf_optimiser import pipeline as pipeline_mod
+
+    def deny(*_a, **_k):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(pipeline_mod, "atomic_copy_file", deny)
+    src = tmp_path / "Plans.pdf"
+    src.write_bytes(compressible_pdf.read_bytes())
+    r = optimise(
+        str(src), str(tmp_path / "Plans-optimised.pdf"), preset="good", verify=False
+    )
+    assert not r.success
+    assert "Could not save Plans-optimised.pdf" in r.message
+    assert "permission" in r.message.lower()
+    assert "already exists" not in r.message.lower()
+
+
+def test_save_folder_creation_error_states_the_real_reason(
+    tmp_path, compressible_pdf, monkeypatch
+):
+    from drawing_pdf_optimiser import pipeline as pipeline_mod
+
+    def folder_blocked(*_a, **_k):
+        raise FileExistsError(17, "File exists", "/nope/dir")
+
+    monkeypatch.setattr(pipeline_mod, "atomic_copy_file", folder_blocked)
+    src = tmp_path / "Plans.pdf"
+    src.write_bytes(compressible_pdf.read_bytes())
+    r = optimise(
+        str(src), str(tmp_path / "Plans-optimised.pdf"), preset="good", verify=False
+    )
+    assert not r.success
+    assert "save folder could not be used" in r.message
+    assert "Choose another folder" in r.message
