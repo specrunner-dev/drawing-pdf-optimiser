@@ -4,6 +4,15 @@ from __future__ import annotations
 import multiprocessing as mp
 import os
 import sys
+from pathlib import Path
+
+_SPAWN_SMOKE_EXE_STEM = "drawingpdfoptimiserspawnsmoke"
+
+
+def _is_spawn_smoke_executable() -> bool:
+    name = sys.executable.replace("\\", "/").rsplit("/", 1)[-1]
+    stem = name[:-4] if name.lower().endswith(".exe") else Path(name).stem
+    return stem.lower() == _SPAWN_SMOKE_EXE_STEM
 
 
 def _apply_smoke_cli_args() -> None:
@@ -51,6 +60,12 @@ if __name__ == "__main__":
         from drawing_pdf_optimiser.shipped_smoke import run_shipped_exe_smoke
 
         run_shipped_exe_smoke()
+    if mp.parent_process() is None and _is_spawn_smoke_executable():
+        print(
+            "DrawingPDFOptimiserSpawnSmoke needs a smoke flag to run (see CI).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     if mp.parent_process() is None:
         from drawing_pdf_optimiser.gui import main
 

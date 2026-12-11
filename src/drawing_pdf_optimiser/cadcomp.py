@@ -326,9 +326,14 @@ def run_cadcomp(
     a.progress = progress if callable(progress) else None
     a.cancel = cancel if callable(cancel) else None
     a.preset = preset
-    if a.brotli or a.zlib or a.no_share:
-        return _cadcomp_body_legacy(a)
-    return _cadcomp_body(a)
+    global z, GRID, DASH_SAFE, KEEP_QQ
+    saved_state = (z, GRID, DASH_SAFE, KEEP_QQ)
+    try:
+        if a.brotli or a.zlib or a.no_share:
+            return _cadcomp_body_legacy(a)
+        return _cadcomp_body(a)
+    finally:
+        z, GRID, DASH_SAFE, KEEP_QQ = saved_state
 
 
 def _cadcomp_body_legacy(a) -> dict:
