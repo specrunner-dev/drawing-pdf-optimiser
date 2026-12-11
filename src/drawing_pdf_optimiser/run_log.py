@@ -105,8 +105,47 @@ _FILE_UNC_PATH = re.compile(
     re.IGNORECASE,
 )
 _NETWORK_TOKEN = r"\\<network-folder>"
-_PATH_TAIL_SEPARATORS = (" because", ": ", " (", ". ")
+_PATH_TAIL_SEPARATORS = (" because", ": ", ". ")
 _PATH_EXTENSION_END = re.compile(r"\.[A-Za-z0-9]{1,10}(?=[\s,;)\]}]|$)")
+_REASON_PHRASES = (
+    "access is denied",
+    "permission denied",
+    "locked",
+    "the system cannot",
+    "winerror",
+    "errno",
+)
+
+
+def _paren_cut_index(path: str) -> int:
+    """First ' (' that starts a reason remark, not a folder or file name part.
+
+    A bracket only ends the path when a known OS reason phrase follows it, or
+    when its closing bracket comes soon after with no path separator inside
+    and no filename continuation (a backslash, slash, letter or extension)
+    after it. Bounded lookahead keeps this linear on bracket-heavy text.
+    """
+    start = 0
+    while True:
+        index = path.find(" (", start)
+        if index == -1:
+            return len(path)
+        rest = path[index + 2 :]
+        if rest[:24].lower().startswith(_REASON_PHRASES):
+            return index
+        close = rest.find(")", 0, 128)
+        if close != -1:
+            inside = rest[:close]
+            after_index = index + 2 + close + 1
+            after = path[after_index : after_index + 1]
+            continues = (
+                after in ("\\", "/")
+                or after.isalnum()
+                or _PATH_EXTENSION_END.match(path, after_index) is not None
+            )
+            if "\\" not in inside and "/" not in inside and not continues:
+                return index
+        start = index + 1
 
 
 def _trim_path_tail(path: str) -> str:
@@ -116,6 +155,7 @@ def _trim_path_tail(path: str) -> str:
         index = path.find(separator)
         if index != -1:
             cut = min(cut, index)
+    cut = min(cut, _paren_cut_index(path))
     trimmed = path[:cut]
     match = _PATH_EXTENSION_END.search(trimmed)
     if match is not None:

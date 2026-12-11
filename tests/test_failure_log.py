@@ -362,6 +362,11 @@ def test_redact_long_backslash_run_is_fast(monkeypatch, tmp_path):
     assert time.perf_counter() - start < 1.0
     assert "srv" not in out
     assert "because disk full" in out
+    paren_heavy = bs * 2 + "srv" + bs + "share" + bs + (" (" * 100_000)
+    start = time.perf_counter()
+    out = run_log.redact_user_paths(paren_heavy)
+    assert time.perf_counter() - start < 1.0
+    assert "srv" not in out
 
 
 def test_redact_unc_path_keeps_the_reason_after_it(monkeypatch, tmp_path):
@@ -424,6 +429,35 @@ def test_redact_unc_filename_with_parenthesis(monkeypatch, tmp_path):
     out_parens = run_log.redact_user_paths(f"failed: ({bs * 2}srv{bs}share{bs}x.pdf)")
     assert "srv" not in out_parens
     assert ")" in out_parens
+
+
+def test_redact_unc_path_with_parenthesised_names(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    first = bs * 2 + "srv" + bs + "share" + bs + "plan (1).pdf"
+    out = run_log.redact_user_paths(f"saved {first} ok")
+    assert "srv" not in out
+    assert "plan" not in out
+    assert "(1)" not in out
+    assert "ok" in out
+    second = bs * 2 + "srv" + bs + "share" + bs + "Job (Rev B)" + bs + "plan set.pdf"
+    out = run_log.redact_user_paths(f"failed: {second} because disk full")
+    assert "srv" not in out
+    assert "Rev B" not in out
+    assert "plan set" not in out
+    assert "because disk full" in out
+    third = bs * 2 + "srv" + bs + "share" + bs + "out"
+    out = run_log.redact_user_paths(
+        f"The save folder {third} could not be written to "
+        "(Access is denied). Choose another folder and try again."
+    )
+    assert "srv" not in out
+    assert "(Access is denied)" in out
+    assert "Choose another folder" in out
 
 
 def test_log_failure_still_reports_path_when_trimming_fails(monkeypatch, tmp_path):
