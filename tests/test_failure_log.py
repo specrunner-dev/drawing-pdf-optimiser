@@ -350,6 +350,47 @@ def test_redact_long_backslash_run_is_fast(monkeypatch, tmp_path):
         assert out == text
 
 
+def test_redact_unc_path_keeps_the_reason_after_it(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    unc = bs * 2 + "srv" + bs + "share" + bs + "My Dir" + bs + "x.pdf"
+    cases = [
+        (f"failed: {unc} because disk full", "because disk full"),
+        (f"failed: {unc} locked by another program", "locked by another program"),
+        (f"failed: {unc}: access denied", "access denied"),
+        (f"failed: {unc} (locked)", "(locked)"),
+        ("failed: //srv/share/My Dir/x.pdf because disk full", "because disk full"),
+        ("failed: file://srv/share/My Dir/x.pdf because disk full", "because disk full"),
+    ]
+    for text, reason in cases:
+        out = run_log.redact_user_paths(text)
+        assert reason in out, text
+        assert "srv" not in out, text
+        assert "My Dir" not in out, text
+        assert "x.pdf" not in out, text
+
+
+def test_redact_windows_long_path_unc(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    unc = bs * 2 + "?" + bs + "UNC" + bs + "srv" + bs + "share" + bs + "My Dir" + bs + "plan set.pdf"
+    out = run_log.redact_user_paths(f"failed: {unc} because disk full")
+    assert "srv" not in out
+    assert "plan set" not in out
+    assert "because disk full" in out
+    out_plain = run_log.redact_user_paths(f"failed: {unc}")
+    assert "srv" not in out_plain
+    assert "plan set" not in out_plain
+
+
 def test_log_failure_still_reports_path_when_trimming_fails(monkeypatch, tmp_path):
     monkeypatch.setenv("DPO_LOG_DIR", str(tmp_path / "logs"))
 

@@ -92,7 +92,9 @@ def _redaction_prefixes() -> list[str]:
 
 _UNC_HOST = r"(?:\[[^\]\s\"'<>]+\]|[^\s\\/\"'<>|:*?]+)"
 _UNC_BACKSLASH_PATH = re.compile(
-    r"(?<!\\)(?<![\w:])\\{2,}" + _UNC_HOST + r"(?:\\[^\r\n\"'`)\};]*)?"
+    r"(?<!\\)(?<![\w:])\\{2,}(?:\?\\(?i:UNC)\\|)"
+    + _UNC_HOST
+    + r"(?:\\[^\r\n\"'`)\};]*)?"
 )
 _UNC_SLASH_PATH = re.compile(
     r"(?<![\w:/])//" + _UNC_HOST + r"/[^\r\n\"'`)\};]*"
@@ -103,13 +105,35 @@ _FILE_UNC_PATH = re.compile(
     re.IGNORECASE,
 )
 _NETWORK_TOKEN = r"\\<network-folder>"
+_PATH_TAIL_SEPARATORS = (" because", ": ", " (")
+_PATH_EXTENSION_END = re.compile(r"\.[A-Za-z0-9]{1,10}(?=[\s,;)\]}]|$)")
+
+
+def _trim_path_tail(path: str) -> str:
+    """End a matched network path at the filename end, keeping any reason after it."""
+    cut = len(path)
+    for separator in _PATH_TAIL_SEPARATORS:
+        index = path.find(separator)
+        if index != -1:
+            cut = min(cut, index)
+    trimmed = path[:cut]
+    match = _PATH_EXTENSION_END.search(trimmed)
+    if match is not None:
+        trimmed = trimmed[: match.end()]
+    return trimmed
+
+
+def _network_token(match: re.Match[str]) -> str:
+    path = match.group(0)
+    trimmed = _trim_path_tail(path)
+    return _NETWORK_TOKEN + path[len(trimmed) :]
 
 
 def redact_network_paths(text: str) -> str:
     """Replace UNC and file-URL network paths with a token; local paths stay."""
-    text = _FILE_UNC_PATH.sub(_NETWORK_TOKEN, text)
-    text = _UNC_BACKSLASH_PATH.sub(_NETWORK_TOKEN, text)
-    text = _UNC_SLASH_PATH.sub(_NETWORK_TOKEN, text)
+    text = _FILE_UNC_PATH.sub(_network_token, text)
+    text = _UNC_BACKSLASH_PATH.sub(_network_token, text)
+    text = _UNC_SLASH_PATH.sub(_network_token, text)
     return text
 
 
