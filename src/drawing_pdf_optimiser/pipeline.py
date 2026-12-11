@@ -609,7 +609,8 @@ def optimise(
         elapsed_s = time.monotonic() - t0
         pages_checked = len(visual_details) if verify else 0
         try:
-            # Already cached from the visual checks when checks ran; one open at most.
+            # Cached from the visual checks when checks ran. When checks were off
+            # this opens the input once, only to count pages for the log line.
             pages_total = len(_ensure_page_sizes(in_path))
         except Exception:
             pages_total = pages_checked
