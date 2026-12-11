@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import multiprocessing as mp
 import os
 import queue
@@ -357,11 +358,35 @@ def _resources_have_font(resources) -> bool:
         return False
 
 
-def _page_has_text(page) -> bool:
+# A page scan stops at the first text hit and never examines more than this many
+# XObjects in one resources dictionary, so a page with thousands of XObjects
+# cannot make the scan quadratic in pages times XObjects.
+_TEXT_FONT_SCAN_MAX_XOBJECTS = 200
+
+
+def _resources_cache_key(resources):
+    """Identity of an indirect resources object within one opened file, or None."""
     try:
-        resources = page.Resources
+        objgen = resources.objgen
     except Exception:
-        return False
+        return None
+    if objgen and objgen[0]:
+        return (int(objgen[0]), int(objgen[1]))
+    return None
+
+
+def _resources_have_text_font(resources, cache: dict) -> bool:
+    """Font in these resources or in a form XObject under them (capped, cached)."""
+    key = _resources_cache_key(resources) if resources is not None else None
+    if key is not None and key in cache:
+        return cache[key]
+    result = _scan_resources_for_font(resources)
+    if key is not None:
+        cache[key] = result
+    return result
+
+
+def _scan_resources_for_font(resources) -> bool:
     if _resources_have_font(resources):
         return True
     try:
@@ -371,10 +396,14 @@ def _page_has_text(page) -> bool:
     if xobjects is None:
         return False
     try:
-        values = list(xobjects.values())
+        values = xobjects.values()
     except Exception:
         return False
+    examined = 0
     for value in values:
+        if examined >= _TEXT_FONT_SCAN_MAX_XOBJECTS:
+            break
+        examined += 1
         try:
             if value.get("/Subtype") == pikepdf.Name.Form and _resources_have_font(
                 value.get("/Resources")
@@ -385,12 +414,25 @@ def _page_has_text(page) -> bool:
     return False
 
 
+def _page_has_text(page, cache: dict) -> bool:
+    try:
+        resources = page.Resources
+    except Exception:
+        return False
+    return _resources_have_text_font(resources, cache)
+
+
 def text_page_numbers(pdf_path: str) -> list[int]:
-    """1-based numbers of pages whose resources (or a form XObject) carry a font."""
+    """1-based numbers of pages whose resources (or a form XObject) carry a font.
+
+    Identical indirect resources shared by many pages are scanned once. The cache
+    lives for this one call, keyed by object identity inside the opened file.
+    """
     out: list[int] = []
+    cache: dict = {}
     with pikepdf.open(pdf_path) as pdf:
         for i, page in enumerate(pdf.pages):
-            if _page_has_text(page):
+            if _page_has_text(page, cache):
                 out.append(i + 1)
     return out
 
@@ -480,11 +522,34 @@ def _validate_rects_payload(data) -> dict:
     for item in data["rects"]:
         if not isinstance(item, (list, tuple)) or len(item) != 4:
             raise RuntimeError("rects payload malformed")
-        rects.append([float(v) for v in item])
+        values = [float(v) for v in item]
+        if not all(math.isfinite(v) for v in values):
+            raise RuntimeError("rects payload has a non-finite value")
+        rects.append(values)
     crop = data.get("crop")
-    crop_out = [float(v) for v in crop] if isinstance(crop, (list, tuple)) and len(crop) == 4 else None
+    crop_out = None
+    if isinstance(crop, (list, tuple)) and len(crop) == 4:
+        crop_values = [float(v) for v in crop]
+        if not all(math.isfinite(v) for v in crop_values):
+            raise RuntimeError("rects payload has a non-finite value")
+        crop_out = crop_values
     rotation = data.get("rotation", 0)
-    return {"rects": rects, "crop": crop_out, "rotation": int(rotation) if isinstance(rotation, (int, float)) else 0}
+    if isinstance(rotation, bool) or not isinstance(rotation, (int, float)) or not math.isfinite(float(rotation)):
+        raise RuntimeError("rects payload has a bad rotation")
+    return {"rects": rects, "crop": crop_out, "rotation": int(rotation)}
+
+
+# Returned when a rects payload arrived but failed validation. The ink check treats
+# it as text ink lost for that one page (the page falls back to the original)
+# instead of letting a bad value break the whole run.
+_INVALID_RECTS_PAYLOAD = {"rects": [], "crop": None, "rotation": 0, "invalid": True}
+
+
+def _validated_or_invalid(data) -> dict:
+    try:
+        return _validate_rects_payload(data)
+    except Exception:
+        return dict(_INVALID_RECTS_PAYLOAD)
 
 
 def _load_rects_payload(path: Path) -> dict:
@@ -1296,38 +1361,46 @@ def page_text_safe(pdf_path: str, page_index: int) -> str | None:
 
 
 def text_rects_safe(pdf_path: str, page_index: int) -> dict | None:
-    """Text run boxes for one page via the same isolation routes as page text."""
+    """Text run boxes for one page via the same isolation routes as page text.
+
+    A payload that arrives but fails validation becomes the invalid sentinel, so
+    only that page fails closed. A payload that never arrives returns None and
+    the ink check is skipped for that page.
+    """
     if os.environ.get("DPO_INPROCESS_RENDER") == "1":
         try:
-            return _validate_rects_payload(_page_text_rects_inprocess(pdf_path, page_index))
+            raw = _page_text_rects_inprocess(pdf_path, page_index)
         except Exception:
             return None
+        return _validated_or_invalid(raw)
     try:
         if getattr(sys, "frozen", False):
             worker = _active_frozen_worker()
             if worker is not None:
-                return _validate_rects_payload(
-                    worker.run_job(
-                        "rects",
-                        pdf_path,
-                        page_index,
-                        dpi=None,
-                        timeout_s=_TEXT_TIMEOUT_S,
-                    )
+                result = worker.run_job(
+                    "rects",
+                    pdf_path,
+                    page_index,
+                    dpi=None,
+                    timeout_s=_TEXT_TIMEOUT_S,
                 )
-            return _run_frozen_reexec_job(
-                job="rects",
-                pdf_path=pdf_path,
-                page_index=page_index,
-                dpi=None,
-                timeout_s=_TEXT_TIMEOUT_S,
-            )
+                return _validated_or_invalid(result)
+            try:
+                return _run_frozen_reexec_job(
+                    job="rects",
+                    pdf_path=pdf_path,
+                    page_index=page_index,
+                    dpi=None,
+                    timeout_s=_TEXT_TIMEOUT_S,
+                )
+            except (RuntimeError, ValueError):
+                return dict(_INVALID_RECTS_PAYLOAD)
         payload = _run_spawn_job(
             _rects_worker,
             (pdf_path, page_index),
             timeout_s=_TEXT_TIMEOUT_S,
         )
-        return _validate_rects_payload(payload)
+        return _validated_or_invalid(payload)
     except OptimiseCancelled:
         raise
     except Exception:
@@ -1342,6 +1415,21 @@ _TEXT_INK_GREY = 170
 _TEXT_INK_MIN_REF_PX = 30
 _TEXT_INK_MIN_LOSS_PX = 15
 _TEXT_INK_MIN_PRESERVED = 0.4
+# Caps that keep a hostile or broken rect list from turning the ink check into the
+# slowest step of the run. Over a cap the page fails closed (falls back to the
+# original page) rather than spending unbounded time on box arithmetic.
+_TEXT_INK_MAX_RECTS = 5000
+_TEXT_INK_MAX_AREA_FACTOR = 4
+
+
+def _integral_image(mask: np.ndarray) -> np.ndarray:
+    return np.pad(mask.astype(np.int64), ((1, 0), (1, 0))).cumsum(axis=0).cumsum(axis=1)
+
+
+def _integral_box_sum(integral: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> int:
+    return int(
+        integral[y1, x1] - integral[y0, x1] - integral[y1, x0] + integral[y0, x0]
+    )
 
 
 def _text_ink_lost(
@@ -1357,36 +1445,72 @@ def _text_ink_lost(
     original is compared in the two renders: of the dark pixels the original has in
     the box, fewer than 40% still dark in the output (with a real absolute loss)
     means the text has visually disappeared.
+
+    Ink masks are built once per page and summed box by box through integral
+    images, so each rect costs O(1) regardless of its area. Boxes are deduped in
+    pixels and capped (count and total area); over a cap, or on a non-finite
+    value, the page fails closed.
     """
     if not isinstance(payload, dict) or ref.shape != cand.shape:
         return False
-    if int(payload.get("rotation", 0) or 0) != 0:
+    if payload.get("invalid"):
+        return True
+    rotation = payload.get("rotation", 0)
+    if not isinstance(rotation, (int, float)) or not math.isfinite(float(rotation)):
+        return True
+    if int(rotation) != 0:
         return False
     rects = payload.get("rects") or []
     if not rects:
         return False
     crop = payload.get("crop")
     if crop and len(crop) == 4:
-        crop_left, _crop_bottom, _crop_right, crop_top = (float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3]))
+        crop_values = [float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])]
+        if not all(math.isfinite(v) for v in crop_values):
+            return True
+        crop_left, crop_top = crop_values[0], crop_values[3]
     else:
         crop_left = 0.0
         crop_top = ref.shape[0] * 72.0 / dpi
     scale = dpi / 72.0
     height, width = ref.shape
-    for left, bottom, right, top in rects:
-        x0 = max(0, int((float(left) - crop_left) * scale) - 2)
-        x1 = min(width, int(np.ceil((float(right) - crop_left) * scale)) + 2)
-        y0 = max(0, int((crop_top - float(top)) * scale) - 2)
-        y1 = min(height, int(np.ceil((crop_top - float(bottom)) * scale)) + 2)
+    boxes: list[tuple[int, int, int, int]] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    total_area = 0
+    max_area = _TEXT_INK_MAX_AREA_FACTOR * height * width
+    for rect in rects:
+        if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+            return True
+        left, bottom, right, top = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+        if not all(math.isfinite(v) for v in (left, bottom, right, top)):
+            return True
+        x0 = max(0, int((left - crop_left) * scale) - 2)
+        x1 = min(width, int(np.ceil((right - crop_left) * scale)) + 2)
+        y0 = max(0, int((crop_top - top) * scale) - 2)
+        y1 = min(height, int(np.ceil((crop_top - bottom) * scale)) + 2)
         if x1 <= x0 or y1 <= y0:
             continue
-        ref_crop = ref[y0:y1, x0:x1]
-        cand_crop = cand[y0:y1, x0:x1]
-        ref_ink = ref_crop < _TEXT_INK_GREY
-        ref_count = int(ref_ink.sum())
+        box = (x0, y0, x1, y1)
+        if box in seen:
+            continue
+        seen.add(box)
+        if len(seen) > _TEXT_INK_MAX_RECTS:
+            return True
+        total_area += (x1 - x0) * (y1 - y0)
+        if total_area > max_area:
+            return True
+        boxes.append(box)
+    if not boxes:
+        return False
+    ref_ink = ref < _TEXT_INK_GREY
+    preserved_mask = ref_ink & (cand < _TEXT_INK_GREY)
+    ref_integral = _integral_image(ref_ink)
+    preserved_integral = _integral_image(preserved_mask)
+    for x0, y0, x1, y1 in boxes:
+        ref_count = _integral_box_sum(ref_integral, x0, y0, x1, y1)
         if ref_count < _TEXT_INK_MIN_REF_PX:
             continue
-        preserved = int((ref_ink & (cand_crop < _TEXT_INK_GREY)).sum())
+        preserved = _integral_box_sum(preserved_integral, x0, y0, x1, y1)
         if preserved < _TEXT_INK_MIN_PRESERVED * ref_count and ref_count - preserved >= _TEXT_INK_MIN_LOSS_PX:
             return True
     return False
@@ -1504,9 +1628,14 @@ def check_page_visual(
     shape_mismatch = bool(cmp.get("shape_mismatch"))
     ink_lost = False
     if not shape_mismatch:
-        ink_lost = _text_ink_lost(
-            ref_g, cand_g, text_rects_safe(ref_path, idx), limits.verify_dpi
-        )
+        try:
+            ink_lost = _text_ink_lost(
+                ref_g, cand_g, text_rects_safe(ref_path, idx), limits.verify_dpi
+            )
+        except Exception:
+            # A bad rect value fails only this page closed (it falls back to the
+            # original page); it must not stop the whole run.
+            ink_lost = True
 
     ok = text_same
     reason = ""
@@ -1585,6 +1714,9 @@ def find_failing_pages(
     n = len(_ensure_page_sizes(cand_path))
     if pages is not None:
         page_list = pages
+    elif n <= CHECK_ALL_PAGES_UP_TO:
+        # Every page is checked anyway, so scanning for text pages would be wasted work.
+        page_list = sample_page_numbers(n)
     else:
         try:
             text_pages = text_page_numbers(ref_path)

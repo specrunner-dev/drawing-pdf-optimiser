@@ -11,9 +11,12 @@ import pikepdf
 import pytest
 
 from drawing_pdf_optimiser.fallback import restore_original_pages
+import drawing_pdf_optimiser.visual_verify as vv
 from drawing_pdf_optimiser.visual_verify import (
     _approx_max_displacement_mm,
     _compare_grey,
+    _text_ink_lost,
+    _validate_rects_payload,
     check_page_visual,
     limits_for_preset,
     render_grey_safe,
@@ -178,6 +181,112 @@ def test_text_ink_lost_fails_even_when_pixel_diff_is_small(tmp_path):
     )
     assert same.ok
     assert not same.text_ink_lost
+
+
+def test_text_ink_caps_huge_rect_lists_fast():
+    import time
+
+    ref = np.full((200, 200), 255, dtype=np.uint8)
+    ref[50:80, 50:150] = 0
+    payload_page = {"rects": [[0, 0, 200, 200]], "crop": [0, 0, 200, 200], "rotation": 0}
+    start = time.monotonic()
+    # 50,000 copies of one page-sized box dedupe to one box and stay fast.
+    dupes = {"rects": [[0, 0, 200, 200]] * 50_000, "crop": [0, 0, 200, 200], "rotation": 0}
+    assert _text_ink_lost(ref, ref, dupes, 72) is False
+    # Over the rect count cap: fail closed.
+    many = {
+        "rects": [[i % 190, (i // 190) % 190, (i % 190) + 5, ((i // 190) % 190) + 5] for i in range(6001)],
+        "crop": [0, 0, 200, 200],
+        "rotation": 0,
+    }
+    assert _text_ink_lost(ref, ref, many, 72) is True
+    # Over the total area cap (4x page area): fail closed.
+    wide = {
+        "rects": [[i, 0, i + 100, 100] for i in range(100)],
+        "crop": [0, 0, 200, 200],
+        "rotation": 0,
+    }
+    assert _text_ink_lost(ref, ref, wide, 72) is True
+    assert _text_ink_lost(ref, ref, payload_page, 72) is False
+    assert time.monotonic() - start < 5.0
+
+
+def test_nonfinite_rect_values_fail_closed_for_one_page(tmp_path, monkeypatch):
+    import pytest as _pytest
+
+    with _pytest.raises(RuntimeError):
+        _validate_rects_payload(
+            {"rects": [[0, 0, float("nan"), 1]], "crop": None, "rotation": 0}
+        )
+    with _pytest.raises(RuntimeError):
+        _validate_rects_payload(
+            {"rects": [[0, 0, 1, float("inf")]], "crop": None, "rotation": 0}
+        )
+    ref = np.full((50, 50), 255, dtype=np.uint8)
+    ref[10:30, 10:30] = 0
+    bad = {"rects": [[0, 0, float("nan"), 50]], "crop": [0, 0, 50, 50], "rotation": 0}
+    assert _text_ink_lost(ref, ref, bad, 72) is True
+    # Through check_page_visual the bad page fails closed instead of raising.
+    text_pdf = tmp_path / "text.pdf"
+    _text_pdf(text_pdf, white=False)
+    monkeypatch.setattr(
+        vv, "text_rects_safe", lambda *a, **k: {"rects": [[0, 0, float("inf"), 1]], "crop": None, "rotation": 0}
+    )
+    r = check_page_visual(
+        str(text_pdf), str(text_pdf), 1, limits_for_preset("good"), compare_sample_text=False
+    )
+    assert not r.ok
+    assert r.text_ink_lost
+
+
+def test_text_page_numbers_shared_resources_and_form_xobject(tmp_path):
+    pdf = pikepdf.new()
+    font = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.Type1,
+            BaseFont=pikepdf.Name.Helvetica,
+            Encoding=pikepdf.Name.WinAnsiEncoding,
+        )
+    )
+    shared = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=font),
+            ProcSet=pikepdf.Array([pikepdf.Name.PDF, pikepdf.Name.Text]),
+        )
+    )
+    # 130 pages share one indirect resources dictionary; a form XObject page has
+    # its font only inside the form.
+    form = pdf.make_indirect(
+        pikepdf.Stream(
+            pdf,
+            b"",
+            Resources=pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font)),
+        )
+    )
+    form.Subtype = pikepdf.Name.Form
+    form.BBox = pikepdf.Array([0, 0, 100, 100])
+    found = []
+    for i in range(130):
+        page = pdf.add_blank_page(page_size=(200, 100))
+        if i == 77:
+            page.obj.Resources = pikepdf.Dictionary(
+                XObject=pikepdf.Dictionary(Fm0=form),
+                ProcSet=pikepdf.Array([pikepdf.Name.PDF]),
+            )
+        elif i == 78:
+            page.obj.Resources = pikepdf.Dictionary(
+                ProcSet=pikepdf.Array([pikepdf.Name.PDF])
+            )
+        else:
+            page.obj.Resources = shared
+        if i in (0, 77, 78):
+            found.append(i + 1)
+    path = tmp_path / "many.pdf"
+    pdf.save(path)
+    pdf.close()
+    expected = [p for p in range(1, 131) if p != 79]
+    assert text_page_numbers(str(path)) == expected
 
 
 @pytest.mark.needs_spawn
