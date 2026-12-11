@@ -564,6 +564,57 @@ def test_only_one_inline_prompt_at_a_time(app):
     assert str(app.btn_add_pdf.cget("state")) == str(tk.NORMAL)
 
 
+def test_prompt_panel_buttons_mapped_at_minimum_size(app):
+    root = app.winfo_toplevel()
+    root.minsize(640, 520)
+    root.geometry("640x520")
+    app._cancel.clear()
+    result: dict = {"value": None}
+
+    def worker() -> None:
+        result["value"] = app._ask_continue_locked("secret.pdf")
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    _pump_until_prompt(app)
+    root.update_idletasks()
+    root.update()
+    assert app._prompt_panel.winfo_ismapped()
+    assert app._prompt_panel.winfo_height() > 0
+    for btn in app._prompt_buttons.values():
+        assert btn.winfo_ismapped(), btn.cget("text")
+        assert btn.winfo_height() > 0
+    _click_prompt_button(app, "Skip")
+    thread.join(timeout=10)
+    assert result["value"] is False
+
+
+def test_prompt_enter_activates_focused_button(app):
+    app._cancel.clear()
+    result: dict = {"value": None}
+
+    def worker() -> None:
+        result["value"] = app._ask_continue_locked("secret.pdf")
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    _pump_until_prompt(app)
+    root = app.winfo_toplevel()
+    continue_btn = app._prompt_buttons["continue"]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        continue_btn.focus_force()
+        root.update_idletasks()
+        root.update()
+        if str(root.focus_get()) == str(continue_btn):
+            break
+    assert str(root.focus_get()) == str(continue_btn)
+    continue_btn.event_generate("<Return>")
+    _pump(app, lambda: result["value"] is not None, timeout=10)
+    thread.join(timeout=5)
+    assert result["value"] is True
+
+
 def test_startup_cleans_stale_temp_files_in_the_save_folder(tmp_path, monkeypatch):
     monkeypatch.setenv("DPO_SETTINGS_DIR", str(tmp_path / "settings"))
     out = tmp_path / "out"

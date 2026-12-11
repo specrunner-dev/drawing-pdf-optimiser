@@ -851,7 +851,7 @@ class OptimiserFrame(ttk.Frame):
             ),
             root.bind(
                 "<Return>",
-                lambda _e: self._answer_inline_prompt(self._prompt_default),
+                lambda _e: self._prompt_return_key(),
                 add="+",
             ),
         ]
@@ -862,7 +862,7 @@ class OptimiserFrame(ttk.Frame):
                 widget.configure(state=tk.DISABLED)
             except tk.TclError:
                 pass
-        self._prompt_panel.pack(fill=tk.X, pady=(0, 10))
+        self._prompt_panel.pack(fill=tk.X, pady=(0, 10), before=self._card)
         default_btn = self._prompt_buttons.get(default)
         if default_btn is not None:
             default_btn.focus_set()
@@ -900,6 +900,19 @@ class OptimiserFrame(ttk.Frame):
         if getattr(self, "btn_optimise", None) is not None:
             self._refresh_optimize_button()
             self._refresh_clear_list_button()
+
+    def _prompt_return_key(self) -> None:
+        """Enter activates the focused prompt button, else the default choice."""
+        try:
+            focused = self.focus_get()
+        except tk.TclError:
+            focused = None
+        if focused is not None:
+            for btn in self._prompt_buttons.values():
+                if str(focused) == str(btn):
+                    btn.invoke()
+                    return
+        self._answer_inline_prompt(self._prompt_default)
 
     def _answer_inline_prompt(self, value) -> None:
         if not self._prompt_active:
