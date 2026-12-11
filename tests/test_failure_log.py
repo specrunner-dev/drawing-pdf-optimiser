@@ -238,8 +238,8 @@ def test_redact_covers_unc_log_dir_and_parenthesis_boundary(monkeypatch, tmp_pat
     unc = bs * 2 + "fileserver" + bs + "drawings" + bs + "plan.pdf"
     fwd_unc = "//fileserver/share/plan.pdf"
     text = (
-        f"home ({home}) unc {unc} fwd {fwd_unc} "
-        f"logdir {log_secret}/drawing-pdf-optimiser.log "
+        f"home ({home})\nunc {unc}\nfwd {fwd_unc}\n"
+        f"logdir {log_secret}/drawing-pdf-optimiser.log\n"
         "see https://example.com/a/b"
     )
     out = run_log.redact_user_paths(text)
@@ -259,6 +259,40 @@ def test_log_failure_redacts_unc_paths_in_the_error(monkeypatch, tmp_path):
     text = path.read_text(encoding="utf-8")
     assert "secretserver" not in text
     assert "failed at" in text
+
+
+def test_redact_unc_path_with_spaces_redacts_to_delimiter(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    unc = bs * 2 + "srv" + bs + "share" + bs + "My Project" + bs + "plan set.pdf"
+    for text in (f"failed for {unc}", f"path '{unc}' locked", f'path "{unc}" locked'):
+        out = run_log.redact_user_paths(text)
+        assert "srv" not in out
+        assert "My Project" not in out
+        assert "plan set" not in out
+    out = run_log.redact_user_paths(f"path '{unc}' locked")
+    assert "locked" in out
+    fwd_unc = "//srv/share/My Project/plan set.pdf"
+    out = run_log.redact_user_paths(f"failed for {fwd_unc}")
+    assert "srv" not in out
+    assert "plan set" not in out
+
+
+def test_redact_keeps_escaped_local_path_unchanged(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    local = "C:" + bs * 2 + "Temp" + bs * 2 + "x.pdf"
+    text = f"saving {local} now"
+    out = run_log.redact_user_paths(text)
+    assert local in out
 
 
 def test_log_failure_still_reports_path_when_trimming_fails(monkeypatch, tmp_path):

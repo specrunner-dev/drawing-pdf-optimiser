@@ -91,10 +91,10 @@ def _redaction_prefixes() -> list[str]:
 
 
 _UNC_BACKSLASH_PATH = re.compile(
-    r"\\{2,}[^\s\\/\"'<>|,;\]\)]+(?:\\[^\s\"'<>|,;\]\)]*)?"
+    r"(?<![\w\\:])\\{2,}[^\s\\/\"'<>|:*?]+(?:\\[^\r\n\"'`)\]};]*)?"
 )
 _UNC_SLASH_PATH = re.compile(
-    r"(?<![\w:])//[^\s/\"'<>|,;\]\)]+/[^\s\"'<>|,;\]\)]*"
+    r"(?<![\w:/])//[^\s/\"'<>|:*?]+/[^\r\n\"'`)\]};]*"
 )
 _NETWORK_TOKEN = r"\\<network-folder>"
 
