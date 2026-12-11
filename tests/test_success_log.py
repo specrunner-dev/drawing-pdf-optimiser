@@ -95,6 +95,52 @@ def test_success_lines_respect_the_size_cap(monkeypatch):
     assert "pages_checked=1/1" in _log_text()
 
 
+def test_file_name_is_sanitised_in_success_and_failure_lines(tmp_path):
+    bad_name = "bad" + chr(0x85) + "name" + chr(0x2028) + "plans" + chr(0x01) + ".pdf"
+    run_log.log_success(
+        preset="good",
+        checks_on=True,
+        pages_checked=1,
+        pages_total=1,
+        bytes_in=10,
+        bytes_out=5,
+        elapsed_s=0.1,
+        file_name=str(tmp_path / bad_name),
+        version="1.1.0b1",
+    )
+    text = _log_text()
+    assert "file=bad?name?plans?.pdf" in text
+    for ch in (chr(0x85), chr(0x2028), chr(0x2029), chr(0x01)):
+        assert ch not in text
+
+    run_log.log_failure(
+        "saving the finished file",
+        RuntimeError("boom"),
+        file_name="evil" + chr(0x2029) + "plans.pdf",
+    )
+    text = _log_text()
+    assert chr(0x2029) not in text
+    assert "file: evil?plans.pdf" in text
+
+
+def test_file_name_is_capped_in_log_lines():
+    run_log.log_success(
+        preset="good",
+        checks_on=True,
+        pages_checked=1,
+        pages_total=1,
+        bytes_in=10,
+        bytes_out=5,
+        elapsed_s=0.1,
+        file_name="x" * 300 + ".pdf",
+        version="1.1.0b1",
+    )
+    line = _success_lines()[0]
+    token = re.search(r"file=(\S+)", line)
+    assert token is not None
+    assert len(token.group(1)) == 200
+
+
 def test_log_success_never_raises(monkeypatch, tmp_path):
     blocker = tmp_path / "file-not-folder"
     blocker.write_text("x")

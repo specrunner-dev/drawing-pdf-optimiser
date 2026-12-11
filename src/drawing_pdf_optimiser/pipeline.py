@@ -43,6 +43,7 @@ from .presets import PRESETS, PresetName, normalise_preset
 from .run_log import log_failure, log_success, redact_exception_paths, redact_network_paths, redact_path
 from .verify_checks import verify_output
 from .visual_verify import (
+    _ensure_page_sizes,
     find_failing_pages,
     frozen_worker_process_starts,
     limits_for_preset,
@@ -156,12 +157,6 @@ def optimise(
     check_input_size(in_path)
     bytes_in = os.path.getsize(in_path)
     in_name = Path(in_path).name
-    pages_total = 0
-    try:
-        with pikepdf.open(in_path) as _src:
-            pages_total = len(_src.pages)
-    except Exception:
-        pages_total = 0
     access, open_error = classify_pdf_access_with_error(in_path)
     if access == PdfAccess.CANNOT_OPEN:
         return OptimiseResult(
@@ -613,6 +608,11 @@ def optimise(
         worker_starts = frozen_worker_process_starts() - worker_starts_before
         elapsed_s = time.monotonic() - t0
         pages_checked = len(visual_details) if verify else 0
+        try:
+            # Already cached from the visual checks when checks ran; one open at most.
+            pages_total = len(_ensure_page_sizes(in_path))
+        except Exception:
+            pages_total = pages_checked
         log_success(
             preset=preset_key,
             checks_on=bool(verify),

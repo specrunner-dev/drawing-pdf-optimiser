@@ -221,6 +221,20 @@ def _trim(path: Path) -> None:
         os.close(fd)
 
 
+_FILE_NAME_MAX_CHARS = 200
+_FILE_NAME_BAD_CHARS = ("\x85", "\u2028", "\u2029")
+
+
+def _safe_file_name(file_name: str | None) -> str:
+    """File name only, safe for one log line: no folder, no control or line-break
+    characters (they become '?'), capped at 200 characters."""
+    raw = Path(file_name).name if file_name else "?"
+    cleaned = "".join(
+        "?" if ord(ch) < 32 or ch in _FILE_NAME_BAD_CHARS else ch for ch in raw
+    )
+    return cleaned[:_FILE_NAME_MAX_CHARS] or "?"
+
+
 def log_failure(
     step: str,
     exc: BaseException,
@@ -248,7 +262,7 @@ def log_failure(
                 [
                     f"=== {stamp}",
                     f"step: {step}",
-                    f"file: {file_name or '?'} ({file_bytes if file_bytes is not None else '?'} bytes)",
+                    f"file: {_safe_file_name(file_name)} ({file_bytes if file_bytes is not None else '?'} bytes)",
                     f"preset: {preset or '?'}",
                     f"app version: {version or '?'}",
                     f"frozen: {bool(getattr(sys, 'frozen', False))}",
@@ -307,7 +321,7 @@ def log_success(
     """
     try:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S %z")
-        name = Path(file_name).name if file_name else "?"
+        name = _safe_file_name(file_name)
         elapsed = f"{float(elapsed_s):.1f}" if elapsed_s is not None else "?"
         line = (
             f"=== {stamp} success"
