@@ -103,35 +103,29 @@ def validate_output_dir(out_dir: str | os.PathLike) -> str | None:
     leads to a folder; a file, or a link to a file, in the folder's place
     is not.
     """
-    message = _validate_output_dir(out_dir)
-    if message is None:
-        return None
-    return redact_network_paths(message)
-
-
-def _validate_output_dir(out_dir: str | os.PathLike) -> str | None:
     folder = Path(out_dir)
+    display = redact_network_paths(str(folder))
     if os.path.lexists(folder) and not folder.is_dir():
         if folder.is_symlink() and not folder.exists():
             return (
-                f"The save folder {folder} could not be used because the name "
+                f"The save folder {display} could not be used because the name "
                 "is a link pointing to a file or folder that does not exist. "
                 "Remove the link or choose another folder and try again."
             )
         return (
-            f"The save folder {folder} could not be used because a file is "
+            f"The save folder {display} could not be used because a file is "
             "already there instead of a folder. Choose another folder and try again."
         )
     try:
         folder.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return (
-            f"Could not create the save folder {folder} ({_reason_text(exc)}). "
+            f"Could not create the save folder {display} ({_reason_text(exc)}). "
             "Choose another folder and try again."
         )
     if not folder.is_dir():
         return (
-            f"The save folder {folder} could not be used because a file is "
+            f"The save folder {display} could not be used because a file is "
             "already there instead of a folder. Choose another folder and try again."
         )
     try:
@@ -141,7 +135,7 @@ def _validate_output_dir(out_dir: str | os.PathLike) -> str | None:
             pass
     except OSError as exc:
         return (
-            f"The save folder {folder} could not be written to "
+            f"The save folder {display} could not be written to "
             f"({_reason_text(exc)}). Choose another folder and try again, or "
             "check you have permission to write there."
         )

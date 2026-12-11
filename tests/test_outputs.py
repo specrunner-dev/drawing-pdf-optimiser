@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -454,6 +455,25 @@ def test_validate_output_dir_rejects_a_dangling_link_with_its_own_reason(tmp_pat
     assert message is not None
     assert "does not exist" in message
     assert "a file is already there" not in message
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="backslash folder names are POSIX-only")
+def test_validate_output_dir_message_keeps_reason_with_network_folder(tmp_path):
+    from drawing_pdf_optimiser.outputs import validate_output_dir
+
+    bs = chr(92)
+    blocker = tmp_path / (bs * 2 + "srv" + bs + "share" + bs + "out")
+    blocker.write_bytes(b"x")
+    message = validate_output_dir(blocker)
+    assert message is not None
+    assert "srv" not in message
+    assert "a file is already there instead of a folder" in message
+    assert "Choose another folder" in message
+    nested = validate_output_dir(blocker / "sub")
+    assert nested is not None
+    assert "srv" not in nested
+    assert "Could not create the save folder" in nested
+    assert "Choose another folder" in nested
 
 
 def test_keep_both_skips_a_dangling_link(tmp_path):
