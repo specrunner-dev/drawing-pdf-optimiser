@@ -36,6 +36,8 @@ A progress bar shows the current step, including progress while linework is comp
 
 The app keeps a running total of the measured size reduction from each completed run (the original file size minus the new file size), shown in MB, then in GB once the total passes 1,000 MB, with a **Reset** button. Running the same file again adds that run's reduction again. The total and your save folder are stored in a small settings file on your computer. Nothing is sent anywhere.
 
+Each run also appends to a small local log file on your computer, at `%LOCALAPPDATA%\Drawing PDF Optimiser\Logs\drawing-pdf-optimiser.log` on Windows. A successful run adds one summary line with the date and time, the app version, the preset, whether checks were on, how many pages were checked out of the total, the file sizes before and after, how long the run took, and the file name only (never its folder). A failed run adds the step that stopped, the preset and version, and the full error details, and the message shown to you points at the log so you can find it. The log is kept to a small size on your computer, your user folder and any network folders are replaced with tokens in what is written, and nothing is sent anywhere.
+
 ## Quick start (developers)
 
 ```bash

@@ -1,6 +1,8 @@
-"""A small local log of runs that failed, so a failure can be traced.
+"""A small local log of finished runs, so a run can be traced after the fact.
 
-The log stays on this computer. Nothing is sent anywhere.
+Each successful run adds one summary line. A failed run adds the step that
+stopped, the preset and version, and the full traceback. The log stays on this
+computer. Nothing is sent anywhere.
 """
 from __future__ import annotations
 
@@ -259,18 +261,7 @@ def log_failure(
                 ]
         )
         body = redact_user_paths(redact_exception_paths(joined, exc))
-        fd = _open_log_fd(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-        try:
-            with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as fh:
-                fd = -1
-                fh.write(body)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        try:
-            _trim(path)
-        except Exception:
-            pass
+        _append_log_text(body, path)
     except Exception:
         return None
     try:
@@ -278,3 +269,58 @@ def log_failure(
     except Exception:
         pass
     return path
+
+
+def _append_log_text(body: str, path: Path) -> None:
+    """Append already-redacted text to the log and trim it to the size cap."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = _open_log_fd(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+    try:
+        with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as fh:
+            fd = -1
+            fh.write(body)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        _trim(path)
+    except Exception:
+        pass
+
+
+def log_success(
+    *,
+    preset: str | None = None,
+    checks_on: bool = False,
+    pages_checked: int = 0,
+    pages_total: int = 0,
+    bytes_in: int | None = None,
+    bytes_out: int | None = None,
+    elapsed_s: float | None = None,
+    file_name: str | None = None,
+    version: str | None = None,
+) -> Path | None:
+    """Append one summary line for a successful run. Never raises.
+
+    Only the file name is recorded, never its folder, so the line carries no
+    user paths. The same size cap and redaction as failure entries apply.
+    """
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S %z")
+        name = Path(file_name).name if file_name else "?"
+        elapsed = f"{float(elapsed_s):.1f}" if elapsed_s is not None else "?"
+        line = (
+            f"=== {stamp} success"
+            f" version={version or '?'}"
+            f" preset={preset or '?'}"
+            f" checks={'on' if checks_on else 'off'}"
+            f" pages_checked={int(pages_checked)}/{int(pages_total)}"
+            f" size_in={bytes_in if bytes_in is not None else '?'}"
+            f" size_out={bytes_out if bytes_out is not None else '?'}"
+            f" elapsed_s={elapsed}"
+            f" file={name}\n"
+        )
+        _append_log_text(redact_user_paths(line), log_path())
+        return log_path()
+    except Exception:
+        return None
