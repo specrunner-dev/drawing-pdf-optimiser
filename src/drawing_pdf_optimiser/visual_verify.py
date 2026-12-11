@@ -5,7 +5,6 @@ import json
 import multiprocessing as mp
 import os
 import queue
-import random
 import subprocess
 import sys
 import tempfile
@@ -158,7 +157,7 @@ def validated_smoke_pdf_out_path(raw: str) -> Path:
 def _validated_job_out(raw: str, *, job: str) -> Path:
     if job == "render":
         suffix = ".npy"
-    elif job == "text_all":
+    elif job in ("text_all", "rects"):
         suffix = ".json"
     else:
         suffix = ".txt"
@@ -269,15 +268,131 @@ class PageVisualResult:
     max_disp_mm: float | None
     reason: str
     skipped_render: bool = False
+    text_ink_lost: bool = False
 
 
-def sample_page_numbers(n_pages: int, *, seed: int = 7) -> list[int]:
-    fixed = [p for p in (1, 11, 30, 47, 53, 96) if p <= n_pages]
-    rest = [p for p in range(1, n_pages + 1) if p not in fixed]
-    if n_pages <= 24:
+# Checking is render-bound, so the number of pages checked is capped. Sets up to
+# CHECK_ALL_PAGES_UP_TO pages are checked in full. Bigger sets are sampled up to
+# MAX_CHECKED_PAGES pages (anchors, a spread of text pages, then an even coverage
+# spread over the whole set), so a 449 page set checks 120 pages instead of the
+# old 26. That costs roughly four to five times the old checking time on a set
+# that large, in exchange for not missing damage that only affects a handful of
+# sampled-out pages.
+CHECK_ALL_PAGES_UP_TO = 60
+MAX_CHECKED_PAGES = 120
+_TEXT_PAGE_BUDGET = 54
+_SAMPLE_ANCHORS = (1, 11, 30, 47, 53, 96)
+
+
+def _evenly_spaced(pages: list[int], count: int) -> list[int]:
+    ordered = sorted(set(pages))
+    if count <= 0:
+        return []
+    if count >= len(ordered):
+        return list(ordered)
+    if count == 1:
+        return [ordered[0]]
+    picked = {round(i * (len(ordered) - 1) / (count - 1)) for i in range(count)}
+    return [ordered[i] for i in sorted(picked)]
+
+
+def _coverage_order(pages: list[int]) -> list[int]:
+    """Ends first, then midpoints outward: truncating this order still covers the range."""
+    ordered = sorted(set(pages))
+    if not ordered:
+        return []
+    order: list[int] = []
+    seen: set[int] = set()
+
+    def emit(index: int) -> None:
+        if index not in seen:
+            seen.add(index)
+            order.append(ordered[index])
+
+    emit(0)
+    if len(ordered) > 1:
+        emit(len(ordered) - 1)
+    queue: list[tuple[int, int]] = [(0, len(ordered) - 1)]
+    head = 0
+    while head < len(queue):
+        lo, hi = queue[head]
+        head += 1
+        if hi - lo < 2:
+            continue
+        mid = (lo + hi) // 2
+        emit(mid)
+        queue.append((lo, mid))
+        queue.append((mid, hi))
+    return order
+
+
+def sample_page_numbers(
+    n_pages: int,
+    *,
+    seed: int = 7,
+    text_pages: list[int] | None = None,
+) -> list[int]:
+    """Pages to check visually, always including a spread of pages that carry text.
+
+    The seed is kept for signature compatibility; selection is deterministic.
+    """
+    if n_pages <= CHECK_ALL_PAGES_UP_TO:
         return list(range(1, n_pages + 1))
-    random.Random(seed).shuffle(rest)
-    return sorted(set(fixed + rest[:20]))
+    chosen: set[int] = {p for p in _SAMPLE_ANCHORS if p <= n_pages}
+    if text_pages:
+        in_range = [p for p in text_pages if 1 <= p <= n_pages]
+        chosen.update(_evenly_spaced(in_range, min(len(in_range), _TEXT_PAGE_BUDGET)))
+    for page in _coverage_order(list(range(1, n_pages + 1))):
+        if len(chosen) >= MAX_CHECKED_PAGES:
+            break
+        chosen.add(page)
+    return sorted(chosen)
+
+
+def _resources_have_font(resources) -> bool:
+    try:
+        fonts = resources.get("/Font") if resources is not None else None
+        return fonts is not None and len(fonts) > 0
+    except Exception:
+        return False
+
+
+def _page_has_text(page) -> bool:
+    try:
+        resources = page.Resources
+    except Exception:
+        return False
+    if _resources_have_font(resources):
+        return True
+    try:
+        xobjects = resources.get("/XObject") if resources is not None else None
+    except Exception:
+        xobjects = None
+    if xobjects is None:
+        return False
+    try:
+        values = list(xobjects.values())
+    except Exception:
+        return False
+    for value in values:
+        try:
+            if value.get("/Subtype") == pikepdf.Name.Form and _resources_have_font(
+                value.get("/Resources")
+            ):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def text_page_numbers(pdf_path: str) -> list[int]:
+    """1-based numbers of pages whose resources (or a form XObject) carry a font."""
+    out: list[int] = []
+    with pikepdf.open(pdf_path) as pdf:
+        for i, page in enumerate(pdf.pages):
+            if _page_has_text(page):
+                out.append(i + 1)
+    return out
 
 
 def _page_size_pts(pdf_path: str, page_index: int) -> tuple[float, float, float]:
@@ -358,6 +473,27 @@ def _pdf_all_text_inprocess(pdf_path: str) -> list[str]:
             doc.close()
 
 
+def _validate_rects_payload(data) -> dict:
+    if not isinstance(data, dict) or not isinstance(data.get("rects"), list):
+        raise RuntimeError("rects payload malformed")
+    rects: list[list[float]] = []
+    for item in data["rects"]:
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
+            raise RuntimeError("rects payload malformed")
+        rects.append([float(v) for v in item])
+    crop = data.get("crop")
+    crop_out = [float(v) for v in crop] if isinstance(crop, (list, tuple)) and len(crop) == 4 else None
+    rotation = data.get("rotation", 0)
+    return {"rects": rects, "crop": crop_out, "rotation": int(rotation) if isinstance(rotation, (int, float)) else 0}
+
+
+def _load_rects_payload(path: Path) -> dict:
+    size = path.stat().st_size
+    if size > _MAX_TEXT_ALL_FILE_BYTES:
+        raise RuntimeError("rects payload too large")
+    return _validate_rects_payload(json.loads(path.read_text(encoding="utf-8")))
+
+
 def _execute_isolated_job(
     job: str,
     pdf_path: str,
@@ -368,6 +504,11 @@ def _execute_isolated_job(
     if job == "render":
         arr = _render_grey_inprocess(pdf_path, page_index, dpi or 100)
         np.save(out, arr, allow_pickle=False)
+    elif job == "rects":
+        payload = json.dumps(_page_text_rects_inprocess(pdf_path, page_index), ensure_ascii=True)
+        if len(payload.encode("utf-8")) > _MAX_TEXT_ALL_FILE_BYTES:
+            raise ValueError("rects payload too large")
+        out.write_text(payload, encoding="utf-8")
     elif job == "text":
         text = _page_text_inprocess(pdf_path, page_index)
         out.write_text(text, encoding="utf-8")
@@ -424,7 +565,7 @@ def run_frozen_worker_loop() -> None:
         if job == "quit":
             _write_frame(stdout, _worker_reply_json(status="ok", req_id=req_id))
             break
-        if job not in ("render", "text", "text_all"):
+        if job not in ("render", "text", "text_all", "rects"):
             _write_frame(
                 stdout,
                 _worker_reply_json(status="err", req_id=req_id, msg="unknown job"),
@@ -517,13 +658,47 @@ def _page_text_inprocess(pdf_path: str, page_index: int) -> str:
             doc.close()
 
 
+def _page_text_rects_inprocess(pdf_path: str, page_index: int) -> dict:
+    """Text run boxes of one page in PDF points, with its crop box and rotation.
+
+    Any nonzero rotation is reported and no boxes are collected for a rotated page;
+    the ink check only maps boxes to pixels where PDF coordinates line up with the
+    render of an unrotated page.
+    """
+    with _PDFIUM_INPROCESS_LOCK:
+        doc = pdfium.PdfDocument(pdf_path)
+        try:
+            page = doc[page_index]
+            try:
+                rotation = int(page.get_rotation() or 0)
+            except Exception:
+                rotation = 0
+            try:
+                crop = page.get_cropbox()
+                crop_out = [float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])]
+            except Exception:
+                crop_out = None
+            rects: list[list[float]] = []
+            if rotation == 0:
+                tp = page.get_textpage()
+                try:
+                    for i in range(tp.count_rects()):
+                        rect = tp.get_rect(i)
+                        rects.append([float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])])
+                finally:
+                    tp.close()
+            return {"rects": rects, "crop": crop_out, "rotation": rotation}
+        finally:
+            doc.close()
+
+
 def run_frozen_isolated_worker_if_requested() -> None:
     """PyInstaller child: long-lived worker or one-shot job (no multiprocessing.spawn)."""
     if os.environ.get("DPO_ISOLATED_WORKER") == "1":
         run_frozen_worker_loop()
         os._exit(0)
     mode = os.environ.get("DPO_ISOLATED_JOB")
-    if mode not in ("render", "text"):
+    if mode not in ("render", "text", "rects"):
         return
     out: Path | None = None
     meta: Path | None = None
@@ -536,6 +711,9 @@ def run_frozen_isolated_worker_if_requested() -> None:
             dpi = int(os.environ.get("DPO_JOB_DPI", "100"))
             arr = _render_grey_inprocess(pdf_path, page_index, dpi)
             np.save(out, arr)
+        elif mode == "rects":
+            payload = json.dumps(_page_text_rects_inprocess(pdf_path, page_index), ensure_ascii=True)
+            out.write_text(payload, encoding="utf-8")
         else:
             text = _page_text_inprocess(pdf_path, page_index)
             out.write_text(text, encoding="utf-8")
@@ -761,7 +939,7 @@ class _FrozenJobWorker:
                 self._spawn(self._cancel)
             if job == "render":
                 suffix = ".npy"
-            elif job == "text_all":
+            elif job in ("text_all", "rects"):
                 suffix = ".json"
             else:
                 suffix = ".txt"
@@ -804,6 +982,8 @@ class _FrozenJobWorker:
                                 pass
                 if job == "render":
                     return np.load(out, allow_pickle=False)
+                if job == "rects":
+                    return _load_rects_payload(out)
                 if job == "text_all":
                     return _load_text_all_payload(out)
                 text = out.read_text(encoding="utf-8")
@@ -895,7 +1075,7 @@ def _run_frozen_reexec_job(
     if not getattr(sys, "frozen", False):
         raise RuntimeError("frozen re-exec requested outside frozen build")
     _LAST_FROZEN_WORKER_PID = None
-    suffix = ".npy" if job == "render" else ".txt"
+    suffix = ".npy" if job == "render" else ".json" if job == "rects" else ".txt"
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
         out = Path(tf.name)
     meta = _job_out_meta_path(out)
@@ -937,6 +1117,8 @@ def _run_frozen_reexec_job(
                         pass
         if job == "render":
             payload = np.load(out, allow_pickle=False)
+        elif job == "rects":
+            payload = _load_rects_payload(out)
         else:
             text = out.read_text(encoding="utf-8")
             if text.startswith("ERR:"):
@@ -989,6 +1171,16 @@ def _text_worker(pdf_path: str, page_index: int, conn) -> None:
     try:
         text = _page_text_inprocess(pdf_path, page_index)
         conn.send(("ok", text))
+    except Exception as exc:
+        conn.send(("err", str(exc)))
+    finally:
+        conn.close()
+
+
+def _rects_worker(pdf_path: str, page_index: int, conn) -> None:
+    try:
+        payload = _page_text_rects_inprocess(pdf_path, page_index)
+        conn.send(("ok", payload))
     except Exception as exc:
         conn.send(("err", str(exc)))
     finally:
@@ -1103,22 +1295,137 @@ def page_text_safe(pdf_path: str, page_index: int) -> str | None:
         return None
 
 
-def _approx_max_displacement_mm(ref: np.ndarray, cand: np.ndarray, dpi: int) -> float:
+def text_rects_safe(pdf_path: str, page_index: int) -> dict | None:
+    """Text run boxes for one page via the same isolation routes as page text."""
+    if os.environ.get("DPO_INPROCESS_RENDER") == "1":
+        try:
+            return _validate_rects_payload(_page_text_rects_inprocess(pdf_path, page_index))
+        except Exception:
+            return None
+    try:
+        if getattr(sys, "frozen", False):
+            worker = _active_frozen_worker()
+            if worker is not None:
+                return _validate_rects_payload(
+                    worker.run_job(
+                        "rects",
+                        pdf_path,
+                        page_index,
+                        dpi=None,
+                        timeout_s=_TEXT_TIMEOUT_S,
+                    )
+                )
+            return _run_frozen_reexec_job(
+                job="rects",
+                pdf_path=pdf_path,
+                page_index=page_index,
+                dpi=None,
+                timeout_s=_TEXT_TIMEOUT_S,
+            )
+        payload = _run_spawn_job(
+            _rects_worker,
+            (pdf_path, page_index),
+            timeout_s=_TEXT_TIMEOUT_S,
+        )
+        return _validate_rects_payload(payload)
+    except OptimiseCancelled:
+        raise
+    except Exception:
+        return None
+
+
+# Ink in a text run box means a pixel darker than this grey value. 170 catches black
+# and dark coloured text on a white page (the usual drawing sheet) while ignoring
+# antialiasing fringes above it. Runs with almost no ink in the original are skipped,
+# so faint text that was barely visible to start with cannot fail a page.
+_TEXT_INK_GREY = 170
+_TEXT_INK_MIN_REF_PX = 30
+_TEXT_INK_MIN_LOSS_PX = 15
+_TEXT_INK_MIN_PRESERVED = 0.4
+
+
+def _text_ink_lost(
+    ref: np.ndarray,
+    cand: np.ndarray,
+    payload: dict | None,
+    dpi: int,
+) -> bool:
+    """True when a text run that is dark in the original is barely dark in the output.
+
+    Comparing the extracted text cannot catch this case: the text is still in the file,
+    it is only painted in (nearly) the background colour. So each run box from the
+    original is compared in the two renders: of the dark pixels the original has in
+    the box, fewer than 40% still dark in the output (with a real absolute loss)
+    means the text has visually disappeared.
+    """
+    if not isinstance(payload, dict) or ref.shape != cand.shape:
+        return False
+    if int(payload.get("rotation", 0) or 0) != 0:
+        return False
+    rects = payload.get("rects") or []
+    if not rects:
+        return False
+    crop = payload.get("crop")
+    if crop and len(crop) == 4:
+        crop_left, _crop_bottom, _crop_right, crop_top = (float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3]))
+    else:
+        crop_left = 0.0
+        crop_top = ref.shape[0] * 72.0 / dpi
+    scale = dpi / 72.0
+    height, width = ref.shape
+    for left, bottom, right, top in rects:
+        x0 = max(0, int((float(left) - crop_left) * scale) - 2)
+        x1 = min(width, int(np.ceil((float(right) - crop_left) * scale)) + 2)
+        y0 = max(0, int((crop_top - float(top)) * scale) - 2)
+        y1 = min(height, int(np.ceil((crop_top - float(bottom)) * scale)) + 2)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        ref_crop = ref[y0:y1, x0:x1]
+        cand_crop = cand[y0:y1, x0:x1]
+        ref_ink = ref_crop < _TEXT_INK_GREY
+        ref_count = int(ref_ink.sum())
+        if ref_count < _TEXT_INK_MIN_REF_PX:
+            continue
+        preserved = int((ref_ink & (cand_crop < _TEXT_INK_GREY)).sum())
+        if preserved < _TEXT_INK_MIN_PRESERVED * ref_count and ref_count - preserved >= _TEXT_INK_MIN_LOSS_PX:
+            return True
+    return False
+
+
+def _approx_max_displacement_mm(
+    ref: np.ndarray,
+    cand: np.ndarray,
+    dpi: int,
+    *,
+    limit_mm: float | None = None,
+) -> float:
+    """Largest displacement of sampled dark pixels, searched out to the limit radius.
+
+    The old search radius was 3 px at 100 dpi, so this could never report more than
+    about 0.76 mm and a 2.5 mm limit could never trip. The search now extends to the
+    limit itself (2.5 mm when no limit is given): 0.0 means every sampled dark pixel
+    in the reference has a candidate dark pixel within the limit radius, and the
+    returned radius in mm (just over the limit) means at least one does not. The
+    exact distance beyond the radius is not measured, which is enough to enforce
+    the limit honestly.
+    """
     ri = ref < 128
     cl = cand < 224
     if not ri.any():
         return 0.0
-    max_miss_px = 0
-    radius = max(3, int(dpi / 50))
+    search_mm = limit_mm if limit_mm is not None else 2.5
+    radius = max(3, int(np.ceil(search_mm * dpi / 25.4)))
+    yy, xx = np.ogrid[-radius : radius + 1, -radius : radius + 1]
+    disc = xx * xx + yy * yy <= radius * radius
+    padded = np.pad(cl, radius, mode="constant", constant_values=False)
     coords = np.argwhere(ri)
     step = max(1, len(coords) // 4000)
     for y, x in coords[::step]:
-        y0, y1 = max(0, y - radius), min(ref.shape[0], y + radius + 1)
-        x0, x1 = max(0, x - radius), min(ref.shape[1], x + radius + 1)
-        if cl[y0:y1, x0:x1].any():
+        py, px = int(y) + radius, int(x) + radius
+        if (padded[py - radius : py + radius + 1, px - radius : px + radius + 1] & disc).any():
             continue
-        max_miss_px = max(max_miss_px, radius)
-    return max_miss_px * 25.4 / dpi
+        return radius * 25.4 / dpi
+    return 0.0
 
 
 def _page_text_same(ref_path: str, cand_path: str, page_index: int) -> bool:
@@ -1188,13 +1495,24 @@ def check_page_visual(
         )
 
     cmp = _compare_grey(ref_g, cand_g, tol=limits.grey_tolerance)
-    disp_mm = _approx_max_displacement_mm(ref_g, cand_g, limits.verify_dpi)
+    disp_mm = _approx_max_displacement_mm(
+        ref_g,
+        cand_g,
+        limits.verify_dpi,
+        limit_mm=limits.max_dark_displacement_mm,
+    )
+    shape_mismatch = bool(cmp.get("shape_mismatch"))
+    ink_lost = False
+    if not shape_mismatch:
+        ink_lost = _text_ink_lost(
+            ref_g, cand_g, text_rects_safe(ref_path, idx), limits.verify_dpi
+        )
 
     ok = text_same
     reason = ""
     if not text_same:
         reason = "text differs"
-    elif cmp.get("shape_mismatch"):
+    elif shape_mismatch:
         ok = False
         reason = "render size mismatch"
     elif cmp["px_not_explained_by_1px_shift"] > limits.max_px_not_explained_1px:
@@ -1206,6 +1524,9 @@ def check_page_visual(
     ):
         ok = False
         reason = f"linework displacement {disp_mm:.2f} mm"
+    elif ink_lost:
+        ok = False
+        reason = "text ink lost"
 
     return PageVisualResult(
         page=page_number,
@@ -1216,6 +1537,7 @@ def check_page_visual(
         max_disp_mm=round(disp_mm, 4),
         reason=reason,
         skipped_render=False,
+        text_ink_lost=ink_lost,
     )
 
 
@@ -1261,7 +1583,14 @@ def find_failing_pages(
     from .errors import OptimiseCancelled
 
     n = len(_ensure_page_sizes(cand_path))
-    page_list = pages if pages is not None else sample_page_numbers(n)
+    if pages is not None:
+        page_list = pages
+    else:
+        try:
+            text_pages = text_page_numbers(ref_path)
+        except Exception:
+            text_pages = None
+        page_list = sample_page_numbers(n, text_pages=text_pages)
     n_check = len(page_list)
     results: list[PageVisualResult] = []
     helpers = resolve_visual_helpers_for_find_failing()
@@ -1356,6 +1685,14 @@ def find_failing_pages(
 
 
 def limits_for_preset(preset: str) -> VisualLimits:
+    # Pixel budgets are far tighter than the old 12,000 / 20,000. A damaged page from
+    # the Separation colour bug differed by 3,389 pixels, well under the old Best
+    # budget, so the old limits could not catch it. The tighter budgets still leave
+    # room for the image recompression Balanced and Smallest Size do on typical
+    # drawing pages (mostly linework), and when a page goes over, that page alone
+    # falls back to the original, which is the safe direction. The text ink check
+    # in check_page_visual catches text painted in the background colour even when
+    # the total pixel count stays under these budgets.
     if preset == "good":
         return VisualLimits(
             max_px_not_explained_1px=500,
@@ -1364,12 +1701,12 @@ def limits_for_preset(preset: str) -> VisualLimits:
         )
     if preset == "better":
         return VisualLimits(
-            max_px_not_explained_1px=12_000,
+            max_px_not_explained_1px=4_000,
             max_dark_displacement_mm=2.5,
             verify_dpi=100,
         )
     return VisualLimits(
-        max_px_not_explained_1px=20_000,
+        max_px_not_explained_1px=8_000,
         max_dark_displacement_mm=2.5,
         verify_dpi=100,
     )
