@@ -196,6 +196,13 @@ def _windows_taskkill_exe() -> Path:
     return _windows_system32_dir() / "taskkill.exe"
 
 
+def _no_window_creationflags() -> int:
+    """CREATE_NO_WINDOW on Windows so a child never opens a console window."""
+    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return subprocess.CREATE_NO_WINDOW
+    return 0
+
+
 def _taskkill_tree(pid: int) -> bool:
     """Run taskkill /T; return True when the tool ran successfully."""
     if sys.platform != "win32":
@@ -215,6 +222,7 @@ def _taskkill_tree(pid: int) -> bool:
             capture_output=True,
             check=False,
             timeout=_TASKKILL_TIMEOUT_S,
+            creationflags=_no_window_creationflags(),
         )
         return completed.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -642,9 +650,6 @@ class _FrozenJobWorker:
         env.pop("DPO_FROZEN_SPAWN_SMOKE", None)
         env.pop("DPO_SHIPPED_EXE_SMOKE", None)
         env.pop("DPO_INPROCESS_RENDER", None)
-        creationflags = 0
-        if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-            creationflags = subprocess.CREATE_NO_WINDOW
         proc = subprocess.Popen(
             [sys.executable],
             env=env,
@@ -652,7 +657,7 @@ class _FrozenJobWorker:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             bufsize=0,
-            creationflags=creationflags,
+            creationflags=_no_window_creationflags(),
         )
         if self._shutting_down:
             _ensure_worker_terminated(proc)
@@ -904,9 +909,6 @@ def _run_frozen_reexec_job(
     env.pop("DPO_INPROCESS_RENDER", None)
     if job == "render":
         env["DPO_JOB_DPI"] = str(dpi or 100)
-    creationflags = 0
-    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-        creationflags = subprocess.CREATE_NO_WINDOW
     proc: subprocess.Popen[bytes] | None = None
     try:
         proc = subprocess.Popen(
@@ -915,7 +917,7 @@ def _run_frozen_reexec_job(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
+            creationflags=_no_window_creationflags(),
         )
         try:
             proc.wait(timeout=timeout_s)
@@ -1170,7 +1172,7 @@ def check_page_visual(
                 px_not_explained=0,
                 max_px_diff=0,
                 max_disp_mm=None,
-                reason="render skipped (page too large)",
+                reason="render failed",
                 skipped_render=True,
             )
     except Exception:

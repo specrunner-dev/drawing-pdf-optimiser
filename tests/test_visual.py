@@ -134,3 +134,17 @@ def test_restore_page_produces_original_bytes(
 
     with pikepdf.open(synthetic_vector_pdf) as ref, pikepdf.open(out) as got:
         assert _contents_bytes(ref.pages[0]) == _contents_bytes(got.pages[0])
+
+def test_render_failure_reason_is_not_page_too_large(synthetic_vector_pdf, monkeypatch):
+    import drawing_pdf_optimiser.visual_verify as vv
+
+    monkeypatch.setattr(vv, "render_grey_safe", lambda *a, **k: None)
+    r = check_page_visual(
+        str(synthetic_vector_pdf),
+        str(synthetic_vector_pdf),
+        1,
+        limits_for_preset("good"),
+        compare_sample_text=False,
+    )
+    assert not r.ok
+    assert r.reason == "render failed"

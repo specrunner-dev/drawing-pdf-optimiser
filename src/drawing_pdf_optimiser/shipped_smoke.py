@@ -12,6 +12,7 @@ from pathlib import Path
 from drawing_pdf_optimiser.cadcomp import _ensure_spawn_executable, run_cadcomp
 from drawing_pdf_optimiser.cad_workers import choose_visual_helpers
 from drawing_pdf_optimiser.visual_verify import (
+    _no_window_creationflags,
     find_failing_pages,
     frozen_visual_worker_session,
     last_frozen_visual_pool_pids,
@@ -149,9 +150,6 @@ def _frozen_cadcomp_pool_smoke(pdf_path: str) -> tuple[bool, str]:
             return _cadcomp_spawn_pool_smoke(pdf_path), ""
         except Exception as exc:
             return False, f"{type(exc).__name__}: {exc}"
-    creationflags = 0
-    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-        creationflags = subprocess.CREATE_NO_WINDOW
     env = os.environ.copy()
     env["DPO_CADCOMP_POOL_SMOKE"] = "1"
     env["DPO_SMOKE_PDF"] = pdf_path
@@ -164,7 +162,7 @@ def _frozen_cadcomp_pool_smoke(pdf_path: str) -> tuple[bool, str]:
             ],
             env=env,
             cwd=str(helper.parent),
-            creationflags=creationflags,
+            creationflags=_no_window_creationflags(),
             timeout=180,
             capture_output=True,
         )
