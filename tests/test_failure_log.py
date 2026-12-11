@@ -343,11 +343,25 @@ def test_redact_long_backslash_run_is_fast(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-    for text in (chr(92) * 200_000, "/" * 200_000):
+    bs = chr(92)
+    unchanged_cases = (
+        bs * 200_000,
+        "/" * 200_000,
+        "file://[" * 200_000,
+        "//[" * 200_000,
+        (bs * 2 + "[") * 200_000,
+    )
+    for text in unchanged_cases:
         start = time.perf_counter()
         out = run_log.redact_user_paths(text)
         assert time.perf_counter() - start < 1.0
         assert out == text
+    dotted = bs * 2 + "srv" + bs + "share" + bs + ("dir." * 50_000) + "x.pdf because disk full"
+    start = time.perf_counter()
+    out = run_log.redact_user_paths(dotted)
+    assert time.perf_counter() - start < 1.0
+    assert "srv" not in out
+    assert "because disk full" in out
 
 
 def test_redact_unc_path_keeps_the_reason_after_it(monkeypatch, tmp_path):
@@ -389,6 +403,27 @@ def test_redact_windows_long_path_unc(monkeypatch, tmp_path):
     out_plain = run_log.redact_user_paths(f"failed: {unc}")
     assert "srv" not in out_plain
     assert "plan set" not in out_plain
+
+
+def test_redact_unc_filename_with_parenthesis(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    bs = chr(92)
+    unc = bs * 2 + "srv" + bs + "share" + bs + "file(1).pdf"
+    out = run_log.redact_user_paths(f"failed: {unc}")
+    assert "srv" not in out
+    assert "file(1)" not in out
+    assert ".pdf" not in out
+    out_reason = run_log.redact_user_paths(f"failed: {unc} because disk full")
+    assert "srv" not in out_reason
+    assert "file(1)" not in out_reason
+    assert "because disk full" in out_reason
+    out_parens = run_log.redact_user_paths(f"failed: ({bs * 2}srv{bs}share{bs}x.pdf)")
+    assert "srv" not in out_parens
+    assert ")" in out_parens
 
 
 def test_log_failure_still_reports_path_when_trimming_fails(monkeypatch, tmp_path):

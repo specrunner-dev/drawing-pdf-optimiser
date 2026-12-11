@@ -90,22 +90,22 @@ def _redaction_prefixes() -> list[str]:
     return raw
 
 
-_UNC_HOST = r"(?:\[[^\]\s\"'<>]+\]|[^\s\\/\"'<>|:*?]+)"
+_UNC_HOST = r"(?:\[[^\]\s\"'<>]{1,64}+\]|[^\s\\/\"'<>|:*?\[]+)"
 _UNC_BACKSLASH_PATH = re.compile(
     r"(?<!\\)(?<![\w:])\\{2,}(?:\?\\(?i:UNC)\\|)"
     + _UNC_HOST
-    + r"(?:\\[^\r\n\"'`)\};]*)?"
+    + r"(?:\\[^\r\n\"'`\};]*)?"
 )
 _UNC_SLASH_PATH = re.compile(
-    r"(?<![\w:/])//" + _UNC_HOST + r"/[^\r\n\"'`)\};]*"
+    r"(?<![\w:/])//" + _UNC_HOST + r"/[^\r\n\"'`\};]*"
 )
 _FILE_UNC_PATH = re.compile(
     r"(?<![\w])file:(?://|////)" + _UNC_HOST + r"(?=$|[/\s\"'`,)\};])"
-    r"(?:/[^\r\n\"'`)\};]*)?",
+    r"(?:/[^\r\n\"'`\};]*)?",
     re.IGNORECASE,
 )
 _NETWORK_TOKEN = r"\\<network-folder>"
-_PATH_TAIL_SEPARATORS = (" because", ": ", " (")
+_PATH_TAIL_SEPARATORS = (" because", ": ", " (", ". ")
 _PATH_EXTENSION_END = re.compile(r"\.[A-Za-z0-9]{1,10}(?=[\s,;)\]}]|$)")
 
 
