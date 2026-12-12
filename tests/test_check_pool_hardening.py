@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import multiprocessing as mp
 import sys
 import threading
 import time
 
 import pytest
 
+import drawing_pdf_optimiser.cadcomp as cadcomp
 import drawing_pdf_optimiser.gui as gui
 import drawing_pdf_optimiser.visual_verify as vv
 from drawing_pdf_optimiser.errors import OptimiseCancelled
@@ -51,11 +53,18 @@ class _FakeProc:
         self.exitcode = exitcode
         self.pid = 424242
         self.alive = True
+        self.killed = False
+        self.joined = False
 
     def is_alive(self):
         return self.alive
 
     def kill(self):
+        self.alive = False
+        self.killed = True
+
+    def join(self, timeout=None):
+        self.joined = True
         self.alive = False
 
 
@@ -207,6 +216,37 @@ def test_pool_payload_nan_disp_fails_closed():
     assert result.reason == "invalid check result"
 
 
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"text_same": False},
+        {"skipped_render": True},
+        {"text_ink_lost": True},
+        {"text_ink_partly_checked": True},
+        {"text_ink_check_failed": True},
+        {"reason": "text differs"},
+    ],
+)
+def test_pool_payload_ok_true_contradictions_fail_closed(over):
+    # ok=true alongside a failed text, ink, render or reason field is
+    # malformed; the page falls back closed as an invalid result.
+    result = vv._page_result_from_pool_payload(1, _valid_payload(1, **over))
+    assert result.ok is False
+    assert result.reason == "invalid check result"
+    # The same fields with ok=false are a legitimate failed page.
+    failed = vv._page_result_from_pool_payload(
+        1, _valid_payload(1, ok=False, **{"reason": "render failed", **over})
+    )
+    assert failed.ok is False
+    assert failed.reason != "invalid check result"
+
+
+def test_pool_payload_genuine_good_page_still_passes():
+    result = vv._page_result_from_pool_payload(1, _valid_payload(1))
+    assert result.ok is True
+    assert result.reason == ""
+
+
 def test_malformed_pool_result_fails_only_that_page(
     monkeypatch, synthetic_vector_pdf
 ):
@@ -263,6 +303,39 @@ def test_timeout_labelling_with_fake_pool(monkeypatch, synthetic_vector_pdf):
         assert failed == [1, 2]
         assert all(r.reason == expected for r in results), (exitcode, results)
         assert pool.terminated
+
+
+def test_timed_out_reasons_locked_registry_does_not_block():
+    # Simulate a worker that died holding the registry lock mid-write:
+    # labelling must finish promptly, failing closed, not wait forever.
+    registry = mp.get_context("spawn").Array("q", [424242, 424242])
+    lock = registry.get_lock()
+    assert lock.acquire(timeout=0)
+    outcome: dict = {}
+
+    def label():
+        outcome["reasons"] = vv._timed_out_reasons(
+            [1, 2], [_FakeProc(exitcode=None)], registry, {1: 0, 2: 1}
+        )
+
+    thread = threading.Thread(target=label, daemon=True)
+    try:
+        thread.start()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert outcome["reasons"] == {
+            1: "page check timed out",
+            2: "page check timed out",
+        }
+    finally:
+        lock.release()
+
+
+def test_timed_out_reasons_raw_array_marks_per_page():
+    proc = _FakeProc(exitcode=2)
+    registry = mp.get_context("spawn").RawArray("q", [424242, 999999])
+    reasons = vv._timed_out_reasons([1, 2], [proc], registry, {1: 0, 2: 1})
+    assert reasons == {1: "check worker crashed", 2: "page check timed out"}
 
 
 def test_idle_terminate_does_not_poison_later_pass(monkeypatch, synthetic_vector_pdf):
@@ -405,3 +478,67 @@ def test_gui_at_exit_joins_pool_shutdown_before_returning(monkeypatch):
     finally:
         release.set()
         gui._MAIN_UI = old_ui
+
+
+def test_gui_at_exit_kills_pools_when_terminate_stuck(monkeypatch):
+    # A worker ignoring SIGTERM leaves termination stuck past the bounded
+    # join: the atexit path must escalate to kill and still return within
+    # its bounds.
+    release = threading.Event()
+    started = threading.Event()
+    killed: list = []
+
+    class _Frame:
+        _cancel = threading.Event()
+
+    def blocking_visual():
+        started.set()
+        release.wait(timeout=10)
+
+    def fake_kill():
+        killed.append(True)
+        release.set()
+
+    monkeypatch.setattr(gui, "terminate_active_cadcomp_pool", lambda: None)
+    monkeypatch.setattr(gui, "terminate_active_frozen_worker", lambda: None)
+    monkeypatch.setattr(gui, "terminate_active_visual_helpers", blocking_visual)
+    monkeypatch.setattr(gui, "_kill_active_pools", fake_kill)
+    monkeypatch.setattr(gui, "_POOL_SHUTDOWN_JOIN_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(gui, "_POOL_SHUTDOWN_KILL_JOIN_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(gui, "_POOL_SHUTDOWN_THREAD", None)
+    old_ui = gui._MAIN_UI
+    gui._MAIN_UI = _Frame()  # type: ignore[assignment]
+    exit_thread = threading.Thread(target=gui._on_app_exit_at_exit, daemon=True)
+    try:
+        start = time.monotonic()
+        exit_thread.start()
+        assert started.wait(timeout=3)
+        exit_thread.join(timeout=5)
+        assert not exit_thread.is_alive()
+        assert time.monotonic() - start < 5
+        assert killed == [True]
+    finally:
+        release.set()
+        gui._MAIN_UI = old_ui
+
+
+def test_kill_active_worker_processes_kills_check_pool_workers(monkeypatch):
+    proc = _FakeProc()
+    pool = _FakePool(procs=[proc])
+    monkeypatch.setattr(vv, "_CHECK_POOL", pool)
+    monkeypatch.setattr(vv, "_TERMINATING_CHECK_POOL", None)
+    monkeypatch.setattr(vv, "_ACTIVE_FROZEN_WORKER_POOL", None)
+    monkeypatch.setattr(vv, "_ACTIVE_FROZEN_WORKER", None)
+    vv.kill_active_worker_processes()
+    assert proc.killed
+    assert proc.joined
+
+
+def test_kill_active_cadcomp_pool_kills_workers(monkeypatch):
+    proc = _FakeProc()
+    pool = _FakePool(procs=[proc])
+    monkeypatch.setattr(cadcomp, "_ACTIVE_CADCOMP_POOL", pool)
+    monkeypatch.setattr(cadcomp, "_TERMINATING_CADCOMP_POOL", None)
+    cadcomp.kill_active_cadcomp_pool()
+    assert proc.killed
+    assert proc.joined

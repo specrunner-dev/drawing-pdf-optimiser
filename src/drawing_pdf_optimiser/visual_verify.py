@@ -52,6 +52,9 @@ _LAST_FROZEN_VISUAL_POOL_PIDS: list[int] = []
 _ACTIVE_VISUAL_POOL: ThreadPoolExecutor | None = None
 _CHECK_POOL: Any | None = None
 _CHECK_POOL_HELPERS = 0
+# Pool currently inside _terminate_check_pool (the active global is cleared
+# first); the atexit kill escalation reads worker processes from here.
+_TERMINATING_CHECK_POOL: Any | None = None
 # Incremented on every external terminate request. A check pass snapshots
 # the generation when it starts and stops when the value differs from its
 # snapshot, so a terminate that lands just after the snapshot is never
@@ -2091,9 +2094,9 @@ def _check_page_entry(task, worker_fn, slot):
     The mark lets the parent label a timed-out page per worker: a page
     whose marked pid shows a crash exit code crashed, while a page whose
     marked pid is still running timed out. The registry reaches the
-    worker through the pool initializer (the only way a synchronized
-    array may be shared with spawn workers); marking never affects the
-    check itself and any registry problem is ignored.
+    worker through the pool initializer (the only way a shared array may
+    be shared with spawn workers); marking never affects the check
+    itself and any registry problem is ignored.
     """
     try:
         if _WORKER_PAGE_REGISTRY is not None:
@@ -2148,7 +2151,8 @@ def _page_result_from_pool_payload(
     oversize, out-of-range numbers) returns a failed result for this
     page only, so the page falls back to the original. When ``limits``
     is given, a payload claiming ok while its pixel count or displacement
-    exceeds those limits is likewise malformed.
+    exceeds those limits is likewise malformed, as is an ok payload whose
+    text, ink, render or reason fields contradict the claim.
     """
     try:
         if isinstance(raw, (str, bytes, bytearray)):
@@ -2200,6 +2204,19 @@ def _page_result_from_pool_payload(
             return _invalid_pool_result(page_number)
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in reason):
             return _invalid_pool_result(page_number)
+        if payload["ok"]:
+            # A genuine passing page has matching text, a completed render
+            # and ink check, and no failure reason (see check_page_visual);
+            # a payload claiming ok alongside any of these is malformed.
+            if (
+                not payload["text_same"]
+                or payload["skipped_render"]
+                or payload["text_ink_lost"]
+                or payload["text_ink_partly_checked"]
+                or payload["text_ink_check_failed"]
+                or reason != ""
+            ):
+                return _invalid_pool_result(page_number)
         return PageVisualResult(
             page=page_number,
             ok=payload["ok"],
@@ -2293,6 +2310,54 @@ def _tracked_pool_worker_crashed(tracked: list) -> bool:
     return any(_proc_crashed(proc) for proc in tracked)
 
 
+def _registry_marks(registry, count: int) -> list:
+    """Snapshot per-page worker pid marks without ever blocking.
+
+    Production uses a RawArray (no shared lock), so a worker dying
+    mid-write cannot strand the parent. A synchronized array is read
+    only when its lock is free right now: if a dead worker left it held,
+    the marks are treated as unreadable instead of waiting forever.
+    """
+    if registry is None or count <= 0:
+        return []
+    lock = None
+    get_lock = getattr(registry, "get_lock", None)
+    if callable(get_lock):
+        try:
+            lock = get_lock()
+        except Exception:
+            lock = None
+    acquired = False
+    if lock is not None:
+        try:
+            acquired = lock.acquire(timeout=0)
+        except TypeError:
+            try:
+                acquired = lock.acquire(blocking=False)
+            except Exception:
+                return []
+        except Exception:
+            return []
+        if not acquired:
+            return []
+    try:
+        marks = []
+        for slot in range(count):
+            try:
+                marks.append(registry[slot])
+            except Exception:
+                marks.append(0)
+        return marks
+    except Exception:
+        return []
+    finally:
+        if acquired:
+            try:
+                lock.release()
+            except Exception:
+                pass
+
+
 def _timed_out_reasons(timed_out, tracked, registry, slot_by_page) -> dict[int, str]:
     """Crash or timeout label per timed-out page.
 
@@ -2306,12 +2371,8 @@ def _timed_out_reasons(timed_out, tracked, registry, slot_by_page) -> dict[int, 
         for proc in tracked
         if _proc_crashed(proc) and _is_plain_int(getattr(proc, "pid", None))
     }
-    marks: list = []
-    if registry is not None:
-        try:
-            marks = list(registry)
-        except Exception:
-            marks = []
+    count = max(slot_by_page.values(), default=-1) + 1 if slot_by_page else 0
+    marks = _registry_marks(registry, count)
     if not any(marks):
         label = (
             "check worker crashed"
@@ -2338,7 +2399,7 @@ def _terminate_check_pool(pool=None) -> None:
     SIGKILL any survivors, poll again briefly, then stop waiting regardless
     and let the caller continue (deadline paths rerun pages on threads).
     """
-    global _CHECK_POOL, _CHECK_POOL_HELPERS
+    global _CHECK_POOL, _CHECK_POOL_HELPERS, _TERMINATING_CHECK_POOL
     if pool is None:
         pool = _CHECK_POOL
     if _CHECK_POOL is pool:
@@ -2346,6 +2407,7 @@ def _terminate_check_pool(pool=None) -> None:
         _CHECK_POOL_HELPERS = 0
     if pool is None:
         return
+    _TERMINATING_CHECK_POOL = pool
     # Pool.terminate() itself can block (its finalizer drains the task queue
     # in competition with live workers), so run it, and the final join, on
     # daemon threads with timeouts and never wait unboundedly.
@@ -2375,6 +2437,50 @@ def _terminate_check_pool(pool=None) -> None:
         time.sleep(0.05)
 
     _run_bounded_quietly(pool.join, timeout_s=5.0)
+    if _TERMINATING_CHECK_POOL is pool:
+        _TERMINATING_CHECK_POOL = None
+
+
+def _kill_processes_bounded(procs: list) -> None:
+    """SIGKILL each process, then wait briefly per process for exit."""
+    killed = []
+    for proc in procs:
+        try:
+            proc.kill()
+        except Exception:
+            continue
+        killed.append(proc)
+    for proc in killed:
+        try:
+            join = getattr(proc, "join", None)
+            if callable(join):
+                join(timeout=2.0)
+            else:
+                proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+
+def kill_active_worker_processes() -> None:
+    """Last-resort SIGKILL for check-pool and frozen workers at exit.
+
+    Used by the GUI atexit path after the bounded terminate wait: a
+    worker ignoring SIGTERM must not outlive the interpreter. Covers a
+    pool still inside termination via _TERMINATING_CHECK_POOL.
+    """
+    procs: list = []
+    pool = _TERMINATING_CHECK_POOL or _CHECK_POOL
+    if pool is not None:
+        procs.extend(_pool_worker_processes(pool))
+    workers = list(_ACTIVE_FROZEN_WORKER_POOL or [])
+    if _ACTIVE_FROZEN_WORKER is not None:
+        workers.append(_ACTIVE_FROZEN_WORKER)
+    for worker in workers:
+        for attr in ("_live_proc", "_proc"):
+            proc = getattr(worker, attr, None)
+            if proc is not None and not any(known is proc for known in procs):
+                procs.append(proc)
+    _kill_processes_bounded(procs)
 
 
 def _run_bounded_quietly(fn, *, timeout_s: float) -> bool:
@@ -2529,7 +2635,10 @@ def find_failing_pages(
             _CHECK_PASS_ACTIVE = False
             return True
         try:
-            worker_registry = mp.get_context("spawn").Array(
+            # RawArray, never a locked Array: each worker writes only its
+            # own slot, and a worker dying mid-write must not leave a lock
+            # held that would strand the parent when it reads the marks.
+            worker_registry = mp.get_context("spawn").RawArray(
                 "q", [0] * len(page_list)
             )
         except Exception:

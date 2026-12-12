@@ -193,6 +193,29 @@ def test_log_success_strips_unicode_format_chars(tmp_path):
     assert "page 2: image changed" in line
 
 
+def test_log_success_strips_c1_control_chars(tmp_path):
+    path = run_log.log_success(
+        preset="good",
+        checks_on=True,
+        pages_checked=1,
+        pages_total=1,
+        bytes_in=1000,
+        bytes_out=500,
+        elapsed_s=0.1,
+        file_name="plans.pdf",
+        version="1.1.0b1",
+        fallback_reasons=[(1, "text\x9b changed\x85 here")],
+    )
+    assert path is not None
+    text = path.read_text(encoding="utf-8")
+    line = next(
+        item for item in text.splitlines() if item.startswith("fallback_reasons:")
+    )
+    assert "\x9b" not in line
+    assert "\x85" not in line
+    assert "page 1: text changed here" in line
+
+
 def test_optimise_message_and_log_carry_reasons(compressible_pdf, tmp_path, monkeypatch):
     details = [
         PageVisualResult(

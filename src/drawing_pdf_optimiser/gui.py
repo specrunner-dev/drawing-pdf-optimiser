@@ -32,8 +32,12 @@ from .pipeline import (
 )
 from .presets import PRESETS, PresetName
 from .settings import Settings, format_total_saved, load_settings, save_settings
-from .cadcomp import terminate_active_cadcomp_pool
-from .visual_verify import terminate_active_frozen_worker, terminate_active_visual_helpers
+from .cadcomp import kill_active_cadcomp_pool, terminate_active_cadcomp_pool
+from .visual_verify import (
+    kill_active_worker_processes,
+    terminate_active_frozen_worker,
+    terminate_active_visual_helpers,
+)
 
 try:  # Drag and drop is optional: the app works without it.
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -1678,6 +1682,7 @@ def _shutdown_pools() -> None:
 
 _POOL_SHUTDOWN_THREAD: threading.Thread | None = None
 _POOL_SHUTDOWN_JOIN_TIMEOUT_S = 3.0
+_POOL_SHUTDOWN_KILL_JOIN_TIMEOUT_S = 2.0
 
 
 def _start_pool_shutdown() -> threading.Thread:
@@ -1716,18 +1721,35 @@ def _on_app_exit() -> None:
     _start_pool_shutdown()
 
 
+def _kill_active_pools() -> None:
+    """SIGKILL pool workers that ignored the terminate request."""
+    try:
+        kill_active_cadcomp_pool()
+    except Exception:
+        pass
+    try:
+        kill_active_worker_processes()
+    except Exception:
+        pass
+
+
 def _on_app_exit_at_exit() -> None:
     """Atexit handler: start pool shutdown if needed, then join it briefly.
 
     The join is bounded so a stuck termination cannot hang interpreter
     exit, but normal termination (cadcomp pool, frozen worker, check
     pool) completes before the process exits instead of being abandoned
-    when the daemon thread is cut off.
+    when the daemon thread is cut off. If termination is still stuck
+    after the bounded wait, escalate to SIGKILL and join briefly again,
+    so a worker ignoring SIGTERM cannot outlive the interpreter.
     """
     _begin_app_exit()
     thread = _start_pool_shutdown()
     if thread is not threading.current_thread():
         thread.join(timeout=_POOL_SHUTDOWN_JOIN_TIMEOUT_S)
+        if thread.is_alive():
+            _kill_active_pools()
+            thread.join(timeout=_POOL_SHUTDOWN_KILL_JOIN_TIMEOUT_S)
 
 
 def _make_root() -> tk.Tk:
