@@ -15,6 +15,7 @@ import stat
 import sys
 import time
 import traceback
+import unicodedata
 from pathlib import Path
 
 from .settings import APP_FOLDER_NAME
@@ -335,6 +336,61 @@ def _elapsed_token(elapsed_s) -> str:
     return f"{elapsed:.1f}"
 
 
+_FALLBACK_REASONS_LOG_MAX = 20
+_FALLBACK_REASON_MAX_CHARS = 200
+
+
+def _fallback_reasons_line(fallback_reasons) -> str:
+    """One capped log line with per-page reasons, or '' when there are none.
+
+    Entries are (page, reason) pairs. Bad entries are skipped, reasons are
+    flattened to one line and capped, and at most _FALLBACK_REASONS_LOG_MAX
+    pages are listed, with any remainder counted.
+    """
+    if not fallback_reasons:
+        return ""
+    pairs: list[tuple[int, str]] = []
+    seen: set[int] = set()
+    try:
+        entries = list(fallback_reasons)
+    except Exception:
+        return ""
+    for entry in entries:
+        try:
+            page, reason = entry  # type: ignore[misc]
+        except (TypeError, ValueError):
+            continue
+        if isinstance(page, bool):
+            continue
+        try:
+            number = int(page)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if number <= 0 or number > _COUNT_MAX or number in seen:
+            continue
+        seen.add(number)
+        # Drop Unicode format (Cf, such as bidi controls) and control
+        # (Cc, such as C1 controls) characters so a reason cannot
+        # visually reorder or break up the log line.
+        flat = "".join(
+            ""
+            if unicodedata.category(ch) in ("Cf", "Cc")
+            else ("?" if ord(ch) < 32 or ord(ch) == 127 else ch)
+            for ch in str(reason or "")
+        )
+        flat = " ".join(flat.split())[:_FALLBACK_REASON_MAX_CHARS]
+        pairs.append((number, flat or "page looks different"))
+    if not pairs:
+        return ""
+    pairs.sort(key=lambda item: item[0])
+    shown = pairs[:_FALLBACK_REASONS_LOG_MAX]
+    text = "; ".join(f"page {page}: {reason}" for page, reason in shown)
+    hidden = len(pairs) - len(shown)
+    if hidden > 0:
+        text += f"; and {hidden} more"
+    return f"fallback_reasons: {text}\n"
+
+
 def log_success(
     *,
     preset: str | None = None,
@@ -348,11 +404,14 @@ def log_success(
     elapsed_s: float | None = None,
     file_name: str | None = None,
     version: str | None = None,
+    fallback_reasons=None,
 ) -> Path | None:
     """Append one summary line for a successful run. Never raises.
 
     Only the file name is recorded, never its folder, so the line carries no
     user paths. The same size cap and redaction as failure entries apply.
+    When ``fallback_reasons`` holds (page, reason) pairs, a second capped
+    line lists them; reasons are plain fixed phrases from the caller.
     """
     try:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S %z")
@@ -371,6 +430,7 @@ def log_success(
             f" elapsed_s={elapsed}"
             f" file={name}\n"
         )
+        line += _fallback_reasons_line(fallback_reasons)
         _append_log_text(redact_user_paths(line), log_path())
         return log_path()
     except Exception:

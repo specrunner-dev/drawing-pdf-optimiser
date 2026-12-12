@@ -47,6 +47,7 @@ from .visual_verify import (
     find_failing_pages,
     frozen_worker_process_starts,
     limits_for_preset,
+    user_fallback_reason,
 )
 
 
@@ -91,6 +92,105 @@ def _emit_progress(
 def _check_cancel(cancel: Callable[[], bool] | None) -> None:
     if cancel is not None and cancel():
         raise OptimiseCancelled()
+
+
+MAX_FALLBACK_REASON_LINES = 20
+
+
+def _detail_page(detail) -> int | None:
+    value = detail.get("page") if isinstance(detail, dict) else getattr(detail, "page", None)
+    if isinstance(value, bool) or not isinstance(value, int):
+        try:
+            value = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return value if value > 0 else None
+
+
+def _detail_ok(detail) -> bool:
+    value = detail.get("ok") if isinstance(detail, dict) else getattr(detail, "ok", None)
+    return bool(value)
+
+
+def fallback_reason_pairs(details, fallback_pages=None) -> list[tuple[int, str]]:
+    """(page, plain reason) pairs for left-as-original pages, in page order.
+
+    ``details`` is the visual check detail list (PageVisualResult objects or
+    the plain dicts stored in result.details). When ``fallback_pages`` is
+    None the failed pages are taken from the details themselves.
+    """
+    entries = list(details or [])
+    if fallback_pages is None:
+        pages = [
+            page
+            for page in (_detail_page(entry) for entry in entries if not _detail_ok(entry))
+            if page is not None
+        ]
+    else:
+        pages = []
+        for page in fallback_pages:
+            if isinstance(page, bool):
+                continue
+            try:
+                number = int(page)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if number > 0:
+                pages.append(number)
+    by_page: dict[int, object] = {}
+    for entry in entries:
+        page = _detail_page(entry)
+        if page is not None and page not in by_page:
+            by_page[page] = entry
+    pairs: list[tuple[int, str]] = []
+    seen: set[int] = set()
+    for page in sorted(set(pages)):
+        if page in seen:
+            continue
+        seen.add(page)
+        detail = by_page.get(page)
+        reason = user_fallback_reason(detail) if detail is not None else "page looks different"
+        pairs.append((page, reason))
+    return pairs
+
+
+def format_fallback_reason_lines(details, fallback_pages=None, *, cap: int = MAX_FALLBACK_REASON_LINES) -> list[str]:
+    """Indented per-page reason lines for the GUI log and CLI output, capped."""
+    pairs = fallback_reason_pairs(details, fallback_pages)
+    shown = pairs[:cap] if cap and cap > 0 else pairs
+    lines = [f"    Page {page}: {reason}" for page, reason in shown]
+    hidden = len(pairs) - len(shown)
+    if hidden > 0:
+        lines.append(f"    And {hidden} more pages left as original.")
+    return lines
+
+
+def fallback_reason_summary(details, fallback_pages=None, *, cap: int = MAX_FALLBACK_REASON_LINES) -> str:
+    """Inline summary such as '2 (text changed), 5 (image changed)', capped."""
+    pairs = fallback_reason_pairs(details, fallback_pages)
+    if not pairs:
+        return ""
+    shown = pairs[:cap] if cap and cap > 0 else pairs
+    text = ", ".join(f"{page} ({reason})" for page, reason in shown)
+    hidden = len(pairs) - len(shown)
+    if hidden > 0:
+        text += f", and {hidden} more"
+    return text
+
+
+def result_fallback_reason_lines(result, *, cap: int = MAX_FALLBACK_REASON_LINES) -> list[str]:
+    """Reason lines for an OptimiseResult, taken from its stored details."""
+    details = (getattr(result, "details", None) or {}).get("visual_check") or []
+    return format_fallback_reason_lines(
+        details, getattr(result, "fallback_pages", None), cap=cap
+    )
+
+
+def result_fallback_reason_summary(result, *, cap: int = MAX_FALLBACK_REASON_LINES) -> str:
+    details = (getattr(result, "details", None) or {}).get("visual_check") or []
+    return fallback_reason_summary(
+        details, getattr(result, "fallback_pages", None), cap=cap
+    )
 
 
 def linework_skip_user_line(cad_stats: dict) -> str:
@@ -598,11 +698,15 @@ def optimise(
             )
         _emit_progress(progress, 1.0, "Saving")
         saved = 100.0 * (bytes_in - bytes_out) / bytes_in
-        pages = ", ".join(str(p) for p in fallback_pages)
         msg = "Done."
         skip_phrase = linework_skip_user_line(cad_stats)
         if fallback_pages:
-            msg = f"Done. Left as original on pages: {pages}."
+            summary = fallback_reason_summary(visual_details, fallback_pages)
+            if summary:
+                msg = f"Done. Left as original on pages: {summary}."
+            else:
+                pages = ", ".join(str(p) for p in fallback_pages)
+                msg = f"Done. Left as original on pages: {pages}."
         if skip_phrase:
             msg = f"{msg} {skip_phrase}".strip()
         worker_starts = frozen_worker_process_starts() - worker_starts_before
@@ -638,6 +742,9 @@ def optimise(
             elapsed_s=elapsed_s,
             file_name=in_name,
             version=__version__,
+            fallback_reasons=(
+                fallback_reason_pairs(visual_details, fallback_pages) if verify else []
+            ),
         )
         return OptimiseResult(
             success=True,

@@ -1001,3 +1001,47 @@ def test_open_row_output_uses_startfile(app, tmp_path, monkeypatch):
 
     app._open_row_output(_Evt())
     assert opened == [str(pdf)]
+
+
+def test_fallback_reasons_shown_in_result_log(app):
+    def detail(page, reason):
+        return {
+            "page": page,
+            "ok": False,
+            "text_same": True,
+            "px_not_explained": 0,
+            "max_px_diff": 0,
+            "max_disp_mm": None,
+            "reason": reason,
+            "skipped_render": False,
+            "text_ink_lost": False,
+            "text_ink_partly_checked": False,
+            "text_ink_check_failed": False,
+        }
+
+    r = OptimiseResult(
+        success=True,
+        kept_original=False,
+        in_path="Plans.pdf",
+        out_path="Plans-optimised.pdf",
+        preset="good",
+        bytes_in=2_000_000,
+        bytes_out=1_000_000,
+        percent_saved=50.0,
+        seconds=1.0,
+        message="Done.",
+        verify_ok=True,
+        fallback_pages=[2, 3],
+        details={
+            "visual_check": [
+                detail(2, "text differs"),
+                detail(3, "text ink lost"),
+            ]
+        },
+    )
+    app._show_result(r, False, None)
+    text = _log_text(app)
+    assert "Left as original on pages: 2, 3" in text
+    assert "Page 2: text changed" in text
+    assert "Page 3: text ink lost" in text
+    assert "\u2014" not in text

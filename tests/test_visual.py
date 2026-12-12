@@ -1178,8 +1178,10 @@ def test_cancel_during_worker_hang_stops_promptly_without_orphans(tmp_path, monk
 
 
 def test_terminate_before_pass_starts_is_not_cleared(tmp_path, monkeypatch):
-    # A terminate recorded just before the pass starts must stop the pass,
-    # not be cleared by the pass's own setup.
+    # A terminate that lands just after the pass snapshot, while its pool
+    # is starting, must stop the pass instead of being cleared by setup.
+    # The generation counter keeps the late terminate visible to the pass
+    # that snapshotted the older value.
     from drawing_pdf_optimiser.errors import OptimiseCancelled
 
     ref = tmp_path / "term_ref.pdf"
@@ -1187,12 +1189,23 @@ def test_terminate_before_pass_starts_is_not_cleared(tmp_path, monkeypatch):
     _multi_page_dense_pdf(ref)
     _multi_page_dense_pdf(cand)
     monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
-    monkeypatch.setattr(vv, "_CHECK_POOL_TERMINATED", True)
+    original_new_pool = vv._new_check_pool
+
+    def terminating_pool(helpers):
+        pool = original_new_pool(helpers)
+        # External terminate lands after the pass snapshot, before the
+        # pool is registered or any work is submitted.
+        vv.terminate_active_visual_helpers()
+        return pool
+
+    monkeypatch.setattr(vv, "_new_check_pool", terminating_pool)
+    generation_before = vv._CHECK_POOL_TERMINATE_GENERATION
     with pytest.raises(OptimiseCancelled):
         vv.find_failing_pages(
             str(ref), str(cand), limits_for_preset("best"), compare_sample_text=False
         )
-    assert vv._CHECK_POOL_TERMINATED is False
+    assert vv._CHECK_POOL_TERMINATE_GENERATION == generation_before + 1
+    assert vv._CHECK_POOL is None
 
 
 def test_terminate_check_pool_after_crash_is_bounded():
@@ -1228,6 +1241,110 @@ def test_terminate_check_pool_after_crash_is_bounded():
     assert time.monotonic() - start < 15
     assert fake.terminated
     assert fake._pool[0].killed
+
+
+def _new_recycled_pool(helpers, registry=None):
+    """Check pool that recycles each worker after one task (clean exit 0)."""
+    ctx = vv.mp.get_context("spawn")
+    return ctx.Pool(
+        processes=helpers,
+        initializer=vv._init_check_worker,
+        initargs=(registry,),
+        maxtasksperchild=1,
+    )
+
+
+def test_process_pool_crash_after_worker_recycle_is_labelled_crashed(
+    tmp_path, monkeypatch
+):
+    # With maxtasksperchild=1 every worker is replaced after a clean exit,
+    # so the original pids are all gone by the crash page and a pid-only
+    # check cannot tell crash from recycle (and never works on Windows).
+    # Tracking exit codes of every worker object seen labels it crashed.
+    import time
+
+    ref = tmp_path / "recycle_crash_ref.pdf"
+    cand = tmp_path / "recycle_crash_cand.pdf"
+    _multi_page_dense_pdf(ref)
+    _multi_page_dense_pdf(cand)
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
+    monkeypatch.setattr(vv, "_CHECK_PAGE_DEADLINE_S", 6.0)
+    monkeypatch.setattr(vv, "_CHECK_PAGE_WORKER", _simulated_check_worker)
+    monkeypatch.setattr(vv, "_new_check_pool", _new_recycled_pool)
+    monkeypatch.setenv(_TEST_CRASH_PAGE_ENV, "4")
+    monkeypatch.delenv(_TEST_HANG_PAGE_ENV, raising=False)
+    start = time.monotonic()
+    failed, results = vv.find_failing_pages(
+        str(ref), str(cand), limits_for_preset("best"), compare_sample_text=False
+    )
+    assert time.monotonic() - start < 60
+    assert failed == [4]
+    by_page = {r.page: r for r in results}
+    assert by_page[4].ok is False
+    assert by_page[4].reason == "check worker crashed"
+    for page_number in (1, 2, 3):
+        assert by_page[page_number].ok, page_number
+
+
+def test_process_pool_hang_after_worker_recycle_is_labelled_timeout(
+    tmp_path, monkeypatch
+):
+    # Same recycle shape, but the replacement worker hangs instead of
+    # crashing: every tracked exit code is clean or still running, so the
+    # label must be a timeout, not a crash.
+    import time
+
+    ref = tmp_path / "recycle_hang_ref.pdf"
+    cand = tmp_path / "recycle_hang_cand.pdf"
+    _multi_page_dense_pdf(ref)
+    _multi_page_dense_pdf(cand)
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
+    monkeypatch.setattr(vv, "_CHECK_PAGE_DEADLINE_S", 6.0)
+    monkeypatch.setattr(vv, "_CHECK_PAGE_WORKER", _simulated_check_worker)
+    monkeypatch.setattr(vv, "_new_check_pool", _new_recycled_pool)
+    monkeypatch.setenv(_TEST_HANG_PAGE_ENV, "4")
+    monkeypatch.delenv(_TEST_CRASH_PAGE_ENV, raising=False)
+    start = time.monotonic()
+    failed, results = vv.find_failing_pages(
+        str(ref), str(cand), limits_for_preset("best"), compare_sample_text=False
+    )
+    assert time.monotonic() - start < 60
+    assert failed == [4]
+    by_page = {r.page: r for r in results}
+    assert by_page[4].ok is False
+    assert by_page[4].reason == "page check timed out"
+    for page_number in (1, 2, 3):
+        assert by_page[page_number].ok, page_number
+
+
+def test_process_pool_mixed_crash_and_hang_labelled_per_page(
+    tmp_path, monkeypatch
+):
+    # One in-flight page crashes its worker and the other hangs: the
+    # crashed page must read as a crash and the hung page as a timeout,
+    # not one pass-level label for both.
+    import time
+
+    ref = tmp_path / "mixed_ref.pdf"
+    cand = tmp_path / "mixed_cand.pdf"
+    _multi_page_dense_pdf(ref)
+    _multi_page_dense_pdf(cand)
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
+    monkeypatch.setattr(vv, "_CHECK_PAGE_DEADLINE_S", 6.0)
+    monkeypatch.setattr(vv, "_CHECK_PAGE_WORKER", _simulated_check_worker)
+    monkeypatch.setenv(_TEST_CRASH_PAGE_ENV, "1")
+    monkeypatch.setenv(_TEST_HANG_PAGE_ENV, "2")
+    start = time.monotonic()
+    failed, results = vv.find_failing_pages(
+        str(ref), str(cand), limits_for_preset("best"), compare_sample_text=False
+    )
+    assert time.monotonic() - start < 60
+    assert failed == [1, 2]
+    by_page = {r.page: r for r in results}
+    assert by_page[1].reason == "check worker crashed"
+    assert by_page[2].reason == "page check timed out"
+    for page_number in (3, 4):
+        assert by_page[page_number].ok, page_number
 
 
 def test_cancel_during_parallel_checks_stops_the_run(tmp_path, monkeypatch):

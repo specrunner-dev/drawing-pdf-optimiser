@@ -464,6 +464,9 @@ from .errors import CadcompPageTimeout, CadcompPoolSpawnStall, OptimiseCancelled
 
 _W_PDF = {}
 _ACTIVE_CADCOMP_POOL = None
+# Pool currently inside termination (the active global is cleared first);
+# the atexit kill escalation reads worker processes from here.
+_TERMINATING_CADCOMP_POOL = None
 
 _PARSE_CACHE_MIN_S = 5.0
 _PARSE_CACHE_MAX_BYTES = 256 * 1024 * 1024
@@ -584,10 +587,44 @@ def unregister_active_cadcomp_pool(pool) -> None:
 
 
 def terminate_active_cadcomp_pool() -> None:
-    global _ACTIVE_CADCOMP_POOL
+    global _ACTIVE_CADCOMP_POOL, _TERMINATING_CADCOMP_POOL
     pool = _ACTIVE_CADCOMP_POOL
     _ACTIVE_CADCOMP_POOL = None
-    _terminate_cadcomp_pool(pool)
+    _TERMINATING_CADCOMP_POOL = pool
+    try:
+        _terminate_cadcomp_pool(pool)
+    finally:
+        if _TERMINATING_CADCOMP_POOL is pool:
+            _TERMINATING_CADCOMP_POOL = None
+
+
+def kill_active_cadcomp_pool(*, timeout_s: float = 2.0) -> None:
+    """Last-resort SIGKILL for cadcomp workers at exit.
+
+    Used by the GUI atexit path after the bounded terminate wait: a
+    worker ignoring SIGTERM must not outlive the interpreter. The join
+    wait across all workers shares the single timeout_s budget.
+    """
+    pool = _TERMINATING_CADCOMP_POOL or _ACTIVE_CADCOMP_POOL
+    if pool is None:
+        return
+    procs = list(getattr(pool, "_pool", None) or [])
+    killed = []
+    for proc in procs:
+        try:
+            proc.kill()
+        except Exception:
+            continue
+        killed.append(proc)
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    for proc in killed:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            proc.join(timeout=remaining)
+        except Exception:
+            pass
 
 
 def _pool_spawn_executable() -> str:

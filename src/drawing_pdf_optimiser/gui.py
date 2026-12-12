@@ -23,11 +23,21 @@ from .run_log import log_failure, redact_path, redact_user_paths
 from .eta import EtaEstimator, format_eta
 from .io_util import cleanup_stale_temp_files
 from .outputs import ClashChoice, default_output_dir, resolve_output, validate_output_dir
-from .pipeline import OptimiseResult, linework_skip_user_line, optimise
+from .pipeline import (
+    OptimiseResult,
+    linework_skip_user_line,
+    optimise,
+    result_fallback_reason_lines,
+    result_fallback_reason_summary,
+)
 from .presets import PRESETS, PresetName
 from .settings import Settings, format_total_saved, load_settings, save_settings
-from .cadcomp import terminate_active_cadcomp_pool
-from .visual_verify import terminate_active_frozen_worker, terminate_active_visual_helpers
+from .cadcomp import kill_active_cadcomp_pool, terminate_active_cadcomp_pool
+from .visual_verify import (
+    kill_active_worker_processes,
+    terminate_active_frozen_worker,
+    terminate_active_visual_helpers,
+)
 
 try:  # Drag and drop is optional: the app works without it.
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -1596,6 +1606,8 @@ class OptimiserFrame(ttk.Frame):
             + ", ".join(str(p) for p in r.fallback_pages)
         )
         reason = kept_original_reason(message=r.message, failure_step=r.failure_step)
+        reason_lines = result_fallback_reason_lines(r) if r.fallback_pages else []
+        reason_summary = result_fallback_reason_summary(r) if r.fallback_pages else ""
 
         if r.success and r.bytes_out is not None and r.percent_saved is not None:
             self._log_line(
@@ -1610,8 +1622,17 @@ class OptimiserFrame(ttk.Frame):
                 self._log_line(f"  {skip_line}")
             if r.fallback_pages:
                 self._log_line(fallback_line)
+                for reason_line in reason_lines:
+                    self._log_line(reason_line)
             if row_iid:
                 saved_badge = f"{r.percent_saved:.0f}%"
+                detail_parts = []
+                if skipped_checks:
+                    detail_parts.append(SKIP_CHECKS_REMINDER.strip())
+                if reason_summary:
+                    detail_parts.append(
+                        f"Left as original on pages: {reason_summary}."
+                    )
                 self._update_row(
                     row_iid,
                     status="Done",
@@ -1621,26 +1642,68 @@ class OptimiserFrame(ttk.Frame):
                     saved_pct=saved_badge,
                     time_s=f"{r.seconds:.1f} s",
                     skipped_checks=skipped_checks,
-                    status_detail=(
-                        SKIP_CHECKS_REMINDER.strip() if skipped_checks else ""
-                    ),
+                    status_detail=" ".join(detail_parts),
                 )
         else:
             self._log_line(format_kept_original_result(name, r))
             if r.fallback_pages:
                 self._log_line(fail_line)
+                for reason_line in reason_lines:
+                    self._log_line(reason_line)
             if row_iid:
+                fail_detail = reason
+                if reason_summary and reason_summary not in fail_detail:
+                    fail_detail = f"{fail_detail} Left as original on pages: {reason_summary}."
                 self._update_row(
                     row_iid,
                     status=KEPT_ORIGINAL_STATUS_LABEL,
                     original_mb=_fmt_size_mb(r.bytes_in) if r.bytes_in else "",
                     time_s=f"{r.seconds:.1f} s" if r.seconds else "",
-                    status_detail=reason,
+                    status_detail=fail_detail,
                     skipped_checks=False,
                 )
 
 
-def _on_app_exit() -> None:
+def _shutdown_pools() -> None:
+    """Terminate worker pools; runs off the GUI thread (see _on_app_exit)."""
+    try:
+        terminate_active_cadcomp_pool()
+    except Exception:
+        pass
+    try:
+        terminate_active_frozen_worker()
+    except Exception:
+        pass
+    try:
+        terminate_active_visual_helpers()
+    except Exception:
+        pass
+
+
+_POOL_SHUTDOWN_THREAD: threading.Thread | None = None
+# Atexit budget, worst case per stage: terminate join, then the shared
+# SIGKILL join across all pool workers, then a final join of the shutdown
+# thread. Total bounded wait at exit is the sum (3 + 2 + 2 = 7 s), never
+# the much longer worst case of unbounded termination alone.
+_POOL_SHUTDOWN_JOIN_TIMEOUT_S = 3.0
+_POOL_SHUTDOWN_KILL_TIMEOUT_S = 2.0
+_POOL_SHUTDOWN_KILL_JOIN_TIMEOUT_S = 2.0
+
+
+def _start_pool_shutdown() -> threading.Thread:
+    global _POOL_SHUTDOWN_THREAD
+    thread = _POOL_SHUTDOWN_THREAD
+    if thread is not None and thread.is_alive():
+        return thread
+    thread = threading.Thread(
+        target=_shutdown_pools, name="dpo-pool-shutdown", daemon=True
+    )
+    _POOL_SHUTDOWN_THREAD = thread
+    thread.start()
+    return thread
+
+
+def _begin_app_exit() -> None:
     if _MAIN_UI is not None:
         _MAIN_UI._cancel.set()
         dismiss = getattr(_MAIN_UI, "_dismiss_inline_prompt", None)
@@ -1650,9 +1713,57 @@ def _on_app_exit() -> None:
             except Exception:
                 pass
     _resolve_pending_encrypt_prompt(skip=True)
-    terminate_active_cadcomp_pool()
-    terminate_active_frozen_worker()
-    terminate_active_visual_helpers()
+
+
+def _on_app_exit() -> None:
+    _begin_app_exit()
+    # Pool termination can block for many seconds while stuck workers are
+    # killed, so it must not run on the GUI thread: the window would
+    # freeze on close (and on cancel paths that reach exit). The cancel
+    # flag above already stops the worker at its next poll; the bounded
+    # termination itself finishes on the background thread. The atexit
+    # handler below joins that thread briefly at final teardown.
+    _start_pool_shutdown()
+
+
+def _kill_active_pools() -> None:
+    """SIGKILL pool workers that ignored the terminate request.
+
+    Both pool families share the same kill budget constant, so the kill
+    stage waits at most _POOL_SHUTDOWN_KILL_TIMEOUT_S in total per family
+    (each family's worker joins share that one deadline).
+    """
+    try:
+        kill_active_cadcomp_pool(timeout_s=_POOL_SHUTDOWN_KILL_TIMEOUT_S)
+    except Exception:
+        pass
+    try:
+        kill_active_worker_processes(timeout_s=_POOL_SHUTDOWN_KILL_TIMEOUT_S)
+    except Exception:
+        pass
+
+
+def _on_app_exit_at_exit() -> None:
+    """Atexit handler: start pool shutdown if needed, then join it briefly.
+
+    The join is bounded so a stuck termination cannot hang interpreter
+    exit, but normal termination (cadcomp pool, frozen worker, check
+    pool) completes before the process exits instead of being abandoned
+    when the daemon thread is cut off. If termination is still stuck
+    after the bounded wait, escalate to SIGKILL and join briefly again,
+    so a worker ignoring SIGTERM cannot outlive the interpreter. The
+    stages share one consistent budget (terminate join, shared kill
+    join, final thread join; see the _POOL_SHUTDOWN_* constants), so
+    the atexit wait always finishes within that total even though
+    unbounded termination alone could take far longer.
+    """
+    _begin_app_exit()
+    thread = _start_pool_shutdown()
+    if thread is not threading.current_thread():
+        thread.join(timeout=_POOL_SHUTDOWN_JOIN_TIMEOUT_S)
+        if thread.is_alive():
+            _kill_active_pools()
+            thread.join(timeout=_POOL_SHUTDOWN_KILL_JOIN_TIMEOUT_S)
 
 
 def _make_root() -> tk.Tk:
@@ -1681,7 +1792,7 @@ def main() -> None:
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", _close_window)
-    atexit.register(_on_app_exit)
+    atexit.register(_on_app_exit_at_exit)
     root.mainloop()
 
 
