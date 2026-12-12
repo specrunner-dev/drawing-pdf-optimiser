@@ -175,9 +175,16 @@ def test_text_ink_lost_fails_even_when_pixel_diff_is_small(tmp_path):
         )
         assert r.px_not_explained < 20_000
         assert not r.ok
-        assert r.text_ink_lost
         if preset == "good":
+            # Good has no displacement limit, so the ink check runs and trips.
+            assert r.text_ink_lost
             assert r.reason == "text ink lost"
+        else:
+            # Best trips displacement first (white text has no dark ink within
+            # 2.5 mm), so the page already falls back and the ink check is
+            # short-circuited: same fail result and reason, ink flag not set.
+            assert r.reason.startswith("linework displacement")
+            assert not r.text_ink_lost
     same = check_page_visual(
         str(ref), str(ref), 1, limits_for_preset("good"), compare_sample_text=False
     )
@@ -441,8 +448,19 @@ def test_hidden_label_at_formerly_skipped_index_fails_all_presets(tmp_path):
                 str(ref), str(cand), 1, limits_for_preset(preset), compare_sample_text=False
             )
             assert not r.ok, f"{preset} at index {label_after}"
-            assert r.text_ink_lost, f"{preset} at index {label_after}"
             assert not r.text_ink_partly_checked, f"{preset} at index {label_after}"
+            assert not r.text_ink_check_failed, f"{preset} at index {label_after}"
+            if preset == "good":
+                # No displacement limit on good: the ink check itself trips.
+                assert r.text_ink_lost, f"{preset} at index {label_after}"
+                assert r.reason == "text ink lost", f"{preset} at index {label_after}"
+            else:
+                # Better/best trip displacement first, so the ink check is
+                # short-circuited: same fail result and reason as before.
+                assert r.reason.startswith("linework displacement"), (
+                    f"{preset} at index {label_after}"
+                )
+                assert not r.text_ink_lost, f"{preset} at index {label_after}"
 
 
 def test_hidden_label_over_rect_cap_is_flagged(tmp_path):
@@ -977,3 +995,205 @@ def test_render_failure_reason_is_not_page_too_large(synthetic_vector_pdf, monke
     )
     assert not r.ok
     assert r.reason == "render failed"
+
+
+def _multi_page_dense_pdf(path, *, white_page=None, pages=4) -> None:
+    pdf = pikepdf.new()
+    font = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.Type1,
+            BaseFont=pikepdf.Name.Helvetica,
+            Encoding=pikepdf.Name.WinAnsiEncoding,
+        )
+    )
+    for p in range(pages):
+        page = pdf.add_blank_page(page_size=(612, 792))
+        page.obj.Resources = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=font),
+            ProcSet=pikepdf.Array([pikepdf.Name.PDF, pikepdf.Name.Text]),
+        )
+        colour = b"1 1 1 rg " if p == white_page else b"0 g "
+        parts = [colour + b"BT /F1 20 Tf 10 700 Td (HELLO) Tj ET\n"]
+        for row in range(40):
+            for col in range(40):
+                x = 10 + col * 14.0
+                y = 640 - row * 15.0
+                parts.append(f"BT /F1 6 Tf 1 0 0 1 {x:.2f} {y:.2f} Tm (x) Tj ET\n".encode())
+        page.obj.Contents = pdf.make_stream(b"".join(parts))
+    pdf.save(path)
+    pdf.close()
+
+
+def test_process_pool_matches_serial_per_page_results(tmp_path, monkeypatch):
+    # The process pool must give exactly the serial per-page results.
+    ref = tmp_path / "pool_ref.pdf"
+    cand = tmp_path / "pool_cand.pdf"
+    _multi_page_dense_pdf(ref)
+    _multi_page_dense_pdf(cand, white_page=2)
+    limits = limits_for_preset("best")
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 0)
+    failed_serial, serial = vv.find_failing_pages(
+        str(ref), str(cand), limits, compare_sample_text=False
+    )
+    pools = {"count": 0}
+    original_new_pool = vv._new_check_pool
+
+    def counting_pool(helpers):
+        pools["count"] += 1
+        return original_new_pool(helpers)
+
+    monkeypatch.setattr(vv, "_new_check_pool", counting_pool)
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
+    failed_pooled, pooled = vv.find_failing_pages(
+        str(ref), str(cand), limits, compare_sample_text=False
+    )
+    assert pools["count"] == 1
+    assert failed_serial == failed_pooled == [3]
+    assert pooled == serial
+
+
+def test_cancel_during_parallel_checks_stops_the_run(tmp_path, monkeypatch):
+    import time
+
+    from drawing_pdf_optimiser.errors import OptimiseCancelled
+
+    ref = tmp_path / "cancel_ref.pdf"
+    cand = tmp_path / "cancel_cand.pdf"
+    _multi_page_dense_pdf(ref)
+    _multi_page_dense_pdf(cand)
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
+    state = {"cancel": False}
+
+    def progress(_frac, _msg):
+        state["cancel"] = True
+
+    start = time.monotonic()
+    with pytest.raises(OptimiseCancelled):
+        vv.find_failing_pages(
+            str(ref),
+            str(cand),
+            limits_for_preset("best"),
+            compare_sample_text=False,
+            progress=progress,
+            cancel=lambda: state["cancel"],
+        )
+    assert time.monotonic() - start < 30
+    assert vv._CHECK_POOL is None
+
+
+def test_cancel_in_check_jobs_propagates_out_of_check_page(tmp_path, monkeypatch):
+    # A cancel raised by the rects or render job must stop the run, not be
+    # swallowed into a failed page by the broad excepts in check_page_visual.
+    from drawing_pdf_optimiser.errors import OptimiseCancelled
+
+    text_pdf = tmp_path / "text.pdf"
+    _text_pdf(text_pdf, white=False)
+
+    def cancelling(*args, **kwargs):
+        raise OptimiseCancelled()
+
+    monkeypatch.setattr(vv, "text_rects_safe", cancelling)
+    with pytest.raises(OptimiseCancelled):
+        check_page_visual(
+            str(text_pdf), str(text_pdf), 1, limits_for_preset("good"), compare_sample_text=False
+        )
+
+    class CancelledError(Exception):
+        pass
+
+    def foreign_cancel(*args, **kwargs):
+        raise CancelledError("stop")
+
+    monkeypatch.setattr(vv, "text_rects_safe", foreign_cancel)
+    with pytest.raises(CancelledError):
+        check_page_visual(
+            str(text_pdf), str(text_pdf), 1, limits_for_preset("good"), compare_sample_text=False
+        )
+
+    monkeypatch.setattr(vv, "render_grey_safe", cancelling)
+    with pytest.raises(OptimiseCancelled):
+        check_page_visual(
+            str(text_pdf), str(text_pdf), 1, limits_for_preset("good"), compare_sample_text=False
+        )
+
+
+def _reference_ink_lost_box_by_box(ref, cand, rects, height, width) -> bool:
+    # The pre-vectorisation algorithm: map each rect to pixels, then sum each
+    # distinct box one at a time by slicing the ink masks.
+    boxes = []
+    seen = set()
+    for left, bottom, right, top in rects:
+        x0 = max(0, int(left) - 2)
+        x1 = min(width, int(np.ceil(right)) + 2)
+        y0 = max(0, int(height - top) - 2)
+        y1 = min(height, int(np.ceil(height - bottom)) + 2)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        box = (x0, y0, x1, y1)
+        if box in seen:
+            continue
+        seen.add(box)
+        boxes.append(box)
+    ref_ink = ref < vv._TEXT_INK_GREY
+    preserved_mask = ref_ink & (cand < vv._TEXT_INK_GREY)
+    for x0, y0, x1, y1 in boxes:
+        ref_count = int(ref_ink[y0:y1, x0:x1].sum())
+        if ref_count < vv._TEXT_INK_MIN_REF_PX:
+            continue
+        preserved = int(preserved_mask[y0:y1, x0:x1].sum())
+        if preserved < vv._TEXT_INK_MIN_PRESERVED * ref_count and ref_count - preserved >= vv._TEXT_INK_MIN_LOSS_PX:
+            return True
+    return False
+
+
+def test_vectorised_ink_check_matches_box_by_box_loop():
+    # Random box sets: the vectorised check must match the old per-box loop
+    # outcome exactly (bit-identical pass/fail).
+    rng = np.random.default_rng(20261212)
+    for _trial in range(40):
+        height, width = 60, 80
+        ref = np.where(rng.random((height, width)) < 0.35, 0, 255).astype(np.uint8)
+        cand = ref.copy()
+        erase = rng.random((height, width)) < 0.25
+        cand[erase] = 255
+        rects = []
+        for _i in range(int(rng.integers(0, 40))):
+            x = float(rng.uniform(-5, width))
+            y = float(rng.uniform(-5, height))
+            rects.append([x, y, x + float(rng.uniform(1, 20)), y + float(rng.uniform(1, 12))])
+        if rects and rng.random() < 0.5:
+            rects.append(list(rects[0]))
+        payload = {"rects": rects, "crop": [0, 0, width, height], "rotation": 0}
+        lost, partly, failed = _text_ink_check(ref, cand, payload, 72)
+        assert partly is False
+        assert failed is False
+        assert lost == _reference_ink_lost_box_by_box(ref, cand, rects, height, width)
+
+
+def test_pixel_failed_page_skips_the_ink_check(tmp_path, monkeypatch):
+    # Short-circuit: a page already failing on pixel count falls back anyway,
+    # so the ink check (and its rects fetch) must not run for it.
+    ref = tmp_path / "dense.pdf"
+    _dense_text_pdf(ref)
+    cand = tmp_path / "blank.pdf"
+    pdf = pikepdf.new()
+    pdf.add_blank_page(page_size=(612, 792))
+    pdf.save(cand)
+    pdf.close()
+    calls = {"count": 0}
+    original = vv._text_ink_check
+
+    def counting(*args, **kwargs):
+        calls["count"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(vv, "_text_ink_check", counting)
+    r = check_page_visual(
+        str(ref), str(cand), 1, limits_for_preset("good"), compare_sample_text=False
+    )
+    assert not r.ok
+    assert r.reason == "render beyond 1 px tolerance"
+    assert calls["count"] == 0
+    assert not r.text_ink_lost
+    assert not r.text_ink_check_failed

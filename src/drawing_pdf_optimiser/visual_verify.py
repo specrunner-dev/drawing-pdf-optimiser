@@ -38,6 +38,8 @@ _ACTIVE_FROZEN_WORKER: "_FrozenJobWorker | None" = None
 _ACTIVE_FROZEN_WORKER_POOL: list["_FrozenJobWorker"] | None = None
 _LAST_FROZEN_VISUAL_POOL_PIDS: list[int] = []
 _ACTIVE_VISUAL_POOL: ThreadPoolExecutor | None = None
+_CHECK_POOL: Any | None = None
+_CHECK_POOL_HELPERS = 0
 _MAX_JOB_FRAME_BYTES = 4096
 _MAX_REPLY_FRAME_BYTES = 256 * 1024
 _MAX_TEXT_ALL_FILE_BYTES = 16 * 1024 * 1024
@@ -53,6 +55,17 @@ _PAGE_SIZE_CACHE_MAX = 8
 _PageSizeCacheKey = tuple[str, int, int]
 _PAGE_SIZE_CACHE: dict[_PageSizeCacheKey, list[tuple[float, float, float]]] = {}
 _LOG = logging.getLogger(__name__)
+
+_CANCEL_TYPE_NAMES = {"CancelledError", "CancelError"}
+
+
+def _is_cancel_error(exc: BaseException) -> bool:
+    """True for OptimiseCancelled and any other cancel-type exception.
+
+    Broad excepts in the check path must re-raise these instead of turning a
+    user cancel into a failed page or a swallowed result.
+    """
+    return isinstance(exc, OptimiseCancelled) or type(exc).__name__ in _CANCEL_TYPE_NAMES
 
 
 def last_frozen_worker_pid() -> int | None:
@@ -107,6 +120,7 @@ def terminate_active_visual_helpers() -> None:
             pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
+    _terminate_check_pool()
 
 
 def _page_size_cache_key(pdf_path: str) -> _PageSizeCacheKey:
@@ -1334,6 +1348,8 @@ def _render_worker(
     try:
         arr = _render_grey_inprocess(pdf_path, page_index, dpi)
         conn.send(("ok", arr))
+    except OptimiseCancelled:
+        raise
     except Exception as exc:
         conn.send(("err", str(exc)))
     finally:
@@ -1344,6 +1360,8 @@ def _text_worker(pdf_path: str, page_index: int, conn) -> None:
     try:
         text = _page_text_inprocess(pdf_path, page_index)
         conn.send(("ok", text))
+    except OptimiseCancelled:
+        raise
     except Exception as exc:
         conn.send(("err", str(exc)))
     finally:
@@ -1354,6 +1372,8 @@ def _rects_worker(pdf_path: str, page_index: int, conn) -> None:
     try:
         payload = _page_text_rects_inprocess(pdf_path, page_index)
         conn.send(("ok", payload))
+    except OptimiseCancelled:
+        raise
     except Exception as exc:
         conn.send(("err", str(exc)))
     finally:
@@ -1367,7 +1387,11 @@ def render_grey_safe(pdf_path: str, page_index: int, dpi: int) -> np.ndarray | N
     if os.environ.get("DPO_INPROCESS_RENDER") == "1":
         try:
             return _render_grey_inprocess(pdf_path, page_index, dpi)
-        except Exception:
+        except OptimiseCancelled:
+            raise
+        except Exception as exc:
+            if _is_cancel_error(exc):
+                raise
             return None
     try:
         if getattr(sys, "frozen", False):
@@ -1394,7 +1418,9 @@ def render_grey_safe(pdf_path: str, page_index: int, dpi: int) -> np.ndarray | N
         )
     except OptimiseCancelled:
         raise
-    except Exception:
+    except Exception as exc:
+        if _is_cancel_error(exc):
+            raise
         return None
 
 
@@ -1412,7 +1438,11 @@ def pdf_all_texts_safe(pdf_path: str) -> list[str] | None:
     if os.environ.get("DPO_INPROCESS_RENDER") == "1":
         try:
             return _pdf_all_text_inprocess(pdf_path)
-        except Exception:
+        except OptimiseCancelled:
+            raise
+        except Exception as exc:
+            if _is_cancel_error(exc):
+                raise
             return None
     try:
         if getattr(sys, "frozen", False):
@@ -1429,7 +1459,9 @@ def pdf_all_texts_safe(pdf_path: str) -> list[str] | None:
         return _pdf_all_text_inprocess(pdf_path)
     except OptimiseCancelled:
         raise
-    except Exception:
+    except Exception as exc:
+        if _is_cancel_error(exc):
+            raise
         return None
 
 
@@ -1437,7 +1469,11 @@ def page_text_safe(pdf_path: str, page_index: int) -> str | None:
     if os.environ.get("DPO_INPROCESS_RENDER") == "1":
         try:
             return _page_text_inprocess(pdf_path, page_index)
-        except Exception:
+        except OptimiseCancelled:
+            raise
+        except Exception as exc:
+            if _is_cancel_error(exc):
+                raise
             return None
     try:
         if getattr(sys, "frozen", False):
@@ -1464,7 +1500,9 @@ def page_text_safe(pdf_path: str, page_index: int) -> str | None:
         )
     except OptimiseCancelled:
         raise
-    except Exception:
+    except Exception as exc:
+        if _is_cancel_error(exc):
+            raise
         return None
 
 
@@ -1482,7 +1520,9 @@ def text_rects_safe(pdf_path: str, page_index: int) -> dict | None:
             raw = _page_text_rects_inprocess(pdf_path, page_index)
         except OptimiseCancelled:
             raise
-        except Exception:
+        except Exception as exc:
+            if _is_cancel_error(exc):
+                raise
             return dict(_INVALID_RECTS_PAYLOAD)
         return _validated_or_invalid(raw)
     try:
@@ -1499,7 +1539,9 @@ def text_rects_safe(pdf_path: str, page_index: int) -> dict | None:
                     )
                 except OptimiseCancelled:
                     raise
-                except Exception:
+                except Exception as exc:
+                    if _is_cancel_error(exc):
+                        raise
                     return dict(_INVALID_RECTS_PAYLOAD)
                 return _validated_or_invalid(result)
             try:
@@ -1512,7 +1554,9 @@ def text_rects_safe(pdf_path: str, page_index: int) -> dict | None:
                 )
             except OptimiseCancelled:
                 raise
-            except Exception:
+            except Exception as exc:
+                if _is_cancel_error(exc):
+                    raise
                 return dict(_INVALID_RECTS_PAYLOAD)
         payload = _run_spawn_job(
             _rects_worker,
@@ -1522,7 +1566,9 @@ def text_rects_safe(pdf_path: str, page_index: int) -> dict | None:
         return _validated_or_invalid(payload)
     except OptimiseCancelled:
         raise
-    except Exception:
+    except Exception as exc:
+        if _is_cancel_error(exc):
+            raise
         return dict(_INVALID_RECTS_PAYLOAD)
 
 
@@ -1633,14 +1679,27 @@ def _text_ink_check(
     preserved_mask = ref_ink & (cand < _TEXT_INK_GREY)
     ref_integral = _integral_image(ref_ink)
     preserved_integral = _integral_image(preserved_mask)
-    for x0, y0, x1, y1 in boxes:
-        ref_count = _integral_box_sum(ref_integral, x0, y0, x1, y1)
-        if ref_count < _TEXT_INK_MIN_REF_PX:
-            continue
-        preserved = _integral_box_sum(preserved_integral, x0, y0, x1, y1)
-        if preserved < _TEXT_INK_MIN_PRESERVED * ref_count and ref_count - preserved >= _TEXT_INK_MIN_LOSS_PX:
-            return True, False, False
-    return False, False, False
+    # Vectorised per-box sums over the integral images: the same int64
+    # arithmetic and the same float comparison as summing each box in a loop,
+    # so the outcome is bit-identical, only faster on dense pages.
+    coords = np.array(boxes, dtype=np.int64)
+    x0s, y0s, x1s, y1s = coords[:, 0], coords[:, 1], coords[:, 2], coords[:, 3]
+    ref_counts = (
+        ref_integral[y1s, x1s] - ref_integral[y0s, x1s]
+        - ref_integral[y1s, x0s] + ref_integral[y0s, x0s]
+    )
+    preserved_counts = (
+        preserved_integral[y1s, x1s] - preserved_integral[y0s, x1s]
+        - preserved_integral[y1s, x0s] + preserved_integral[y0s, x0s]
+    )
+    lost = bool(
+        (
+            (ref_counts >= _TEXT_INK_MIN_REF_PX)
+            & (preserved_counts < _TEXT_INK_MIN_PRESERVED * ref_counts)
+            & ((ref_counts - preserved_counts) >= _TEXT_INK_MIN_LOSS_PX)
+        ).any()
+    )
+    return lost, False, False
 
 
 def _text_ink_lost(
@@ -1752,7 +1811,11 @@ def check_page_visual(
                 reason="render failed",
                 skipped_render=True,
             )
-    except Exception:
+    except OptimiseCancelled:
+        raise
+    except Exception as exc:
+        if _is_cancel_error(exc):
+            raise
         return PageVisualResult(
             page=page_number,
             ok=False,
@@ -1772,15 +1835,31 @@ def check_page_visual(
         limit_mm=limits.max_dark_displacement_mm,
     )
     shape_mismatch = bool(cmp.get("shape_mismatch"))
+    pixel_failed = (
+        not shape_mismatch
+        and cmp["px_not_explained_by_1px_shift"] > limits.max_px_not_explained_1px
+    )
+    disp_failed = (
+        limits.max_dark_displacement_mm is not None
+        and disp_mm > limits.max_dark_displacement_mm
+    )
     ink_lost = False
     ink_partly_checked = False
     ink_check_failed = False
-    if not shape_mismatch:
+    # Short-circuit: when the page has already failed on text, pixel count or
+    # displacement it falls back anyway, and those reasons outrank ink loss in
+    # the result below, so the expensive rects fetch and ink sums cannot change
+    # the outcome. Skip them; pass/fail and reason are identical.
+    if not shape_mismatch and text_same and not pixel_failed and not disp_failed:
         try:
             ink_lost, ink_partly_checked, ink_check_failed = _text_ink_check(
                 ref_g, cand_g, text_rects_safe(ref_path, idx), limits.verify_dpi
             )
-        except Exception:
+        except OptimiseCancelled:
+            raise
+        except Exception as exc:
+            if _is_cancel_error(exc):
+                raise
             # A bad rect value fails only this page closed (it falls back to the
             # original page); it must not stop the whole run. A raised check is
             # a failed check, reported separately: it is not counted as partly
@@ -1851,6 +1930,65 @@ def resolve_visual_helpers_for_find_failing() -> int:
     if os.environ.get("DPO_SMOKE_VISUAL_POOL") == "1" and frozen and helpers >= 2:
         return min(4, max(2, helpers))
     return helpers
+
+
+def _init_check_worker() -> None:
+    # Each pool worker is its own process, so the in-process PDFium route runs
+    # there without contending for the parent process lock.
+    os.environ["DPO_INPROCESS_RENDER"] = "1"
+
+
+def _check_page_worker(task) -> PageVisualResult:
+    ref_path, cand_path, page_number, limits, compare_sample_text = task
+    return check_page_visual(
+        ref_path,
+        cand_path,
+        page_number,
+        limits,
+        compare_sample_text=compare_sample_text,
+    )
+
+
+def _terminate_check_pool(pool=None) -> None:
+    """Terminate a check pool (the given one, else the active pool), if any."""
+    global _CHECK_POOL, _CHECK_POOL_HELPERS
+    if pool is None:
+        pool = _CHECK_POOL
+    if _CHECK_POOL is pool:
+        _CHECK_POOL = None
+        _CHECK_POOL_HELPERS = 0
+    if pool is not None:
+        try:
+            pool.terminate()
+        except Exception:
+            pass
+        try:
+            pool.join()
+        except Exception:
+            pass
+
+
+def _new_check_pool(helpers: int):
+    """A fresh process pool for one check pass, sized to helpers.
+
+    Fork is preferred where available (fast, and workers inherit this
+    process's already-imported modules); spawn is the fallback (Windows and
+    macOS). Per-pass pools keep worker state, patches and env exactly as they
+    are at call time, and let cancel terminate workers promptly.
+    """
+    ctx = None
+    if sys.platform.startswith("linux"):
+        try:
+            ctx = mp.get_context("fork")
+        except ValueError:
+            ctx = None
+    if ctx is None:
+        ctx = mp.get_context("spawn")
+    return ctx.Pool(
+        processes=helpers,
+        initializer=_init_check_worker,
+        maxtasksperchild=100,
+    )
 
 
 def find_failing_pages(
@@ -1933,34 +2071,91 @@ def find_failing_pages(
                 )
             results.append(_check_page(p, workers))
 
+    def _run_process_pool() -> bool:
+        """Check pages in a process pool (fork where available, else spawn).
+
+        False means the pool is unusable and the caller should fall back to
+        the thread path, which gives the same per-page results.
+        """
+        global _CHECK_POOL, _CHECK_POOL_HELPERS
+        nonlocal completed
+        if cancel and cancel():
+            raise OptimiseCancelled()
+        if not page_list:
+            return True
+        try:
+            pool = _new_check_pool(helpers)
+        except Exception:
+            return False
+        _CHECK_POOL = pool
+        _CHECK_POOL_HELPERS = helpers
+        before = len(results)
+        saved_completed = completed
+        tasks = [
+            (ref_path, cand_path, p, limits, compare_sample_text) for p in page_list
+        ]
+        try:
+            for result in pool.imap_unordered(_check_page_worker, tasks, chunksize=1):
+                if cancel and cancel():
+                    _terminate_check_pool(pool)
+                    raise OptimiseCancelled()
+                results.append(result)
+                _bump_progress()
+            pool.close()
+            pool.join()
+        except OptimiseCancelled:
+            _terminate_check_pool(pool)
+            raise
+        except Exception as exc:
+            if _is_cancel_error(exc):
+                _terminate_check_pool(pool)
+                raise OptimiseCancelled() from exc
+            del results[before:]
+            completed = saved_completed
+            _terminate_check_pool(pool)
+            return False
+        finally:
+            if _CHECK_POOL is pool:
+                _CHECK_POOL = None
+                _CHECK_POOL_HELPERS = 0
+        results.sort(key=lambda r: r.page)
+        return True
+
     def _run_parallel(workers: list[_FrozenJobWorker] | None) -> None:
         from concurrent.futures import as_completed
 
         global _ACTIVE_VISUAL_POOL
         pending: dict = {}
-        with ThreadPoolExecutor(max_workers=helpers) as pool:
-            _ACTIVE_VISUAL_POOL = pool
-            try:
-                for p in page_list:
-                    if cancel and cancel():
-                        raise OptimiseCancelled()
-                    fut = pool.submit(_check_page, p, workers)
-                    pending[fut] = p
-                for fut in as_completed(pending):
-                    if cancel and cancel():
-                        raise OptimiseCancelled()
-                    results.append(fut.result())
-                    _bump_progress()
-            finally:
-                if _ACTIVE_VISUAL_POOL is pool:
-                    _ACTIVE_VISUAL_POOL = None
+        pool = ThreadPoolExecutor(max_workers=helpers)
+        _ACTIVE_VISUAL_POOL = pool
+        finished = False
+        try:
+            for p in page_list:
+                if cancel and cancel():
+                    raise OptimiseCancelled()
+                fut = pool.submit(_check_page, p, workers)
+                pending[fut] = p
+            for fut in as_completed(pending):
+                if cancel and cancel():
+                    raise OptimiseCancelled()
+                results.append(fut.result())
+                _bump_progress()
+            finished = True
+        finally:
+            if _ACTIVE_VISUAL_POOL is pool:
+                _ACTIVE_VISUAL_POOL = None
+            # On cancel or error, do not wait for in-flight pages: cancel the
+            # queued futures and let running ones be abandoned (frozen workers
+            # are force-closed by their pool context right after this).
+            pool.shutdown(wait=finished, cancel_futures=not finished)
         results.sort(key=lambda r: r.page)
 
     if use_parallel and frozen:
         with frozen_visual_workers_pool(helpers, cancel=cancel) as workers:
             _run_parallel(workers)
     elif use_parallel:
-        _run_parallel(None)
+        if not _run_process_pool():
+            _run_parallel(None)
     elif frozen:
         with frozen_visual_worker_session(cancel=cancel):
             _run_serial(None)
