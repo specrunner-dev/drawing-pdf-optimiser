@@ -1053,6 +1053,110 @@ def test_process_pool_matches_serial_per_page_results(tmp_path, monkeypatch):
     assert pooled == serial
 
 
+def test_process_pool_worker_crash_fails_only_that_page(tmp_path, monkeypatch):
+    # A worker that dies on a page never delivers a result: the per-page
+    # deadline must bound the wait, that page fails closed, and every other
+    # page keeps its serial result (rerun on the thread path).
+    import time
+
+    ref = tmp_path / "crash_ref.pdf"
+    cand = tmp_path / "crash_cand.pdf"
+    _multi_page_dense_pdf(ref)
+    _multi_page_dense_pdf(cand)
+    limits = limits_for_preset("best")
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 0)
+    _failed_serial, serial = vv.find_failing_pages(
+        str(ref), str(cand), limits, compare_sample_text=False
+    )
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
+    monkeypatch.setattr(vv, "_CHECK_PAGE_DEADLINE_S", 3.0)
+    monkeypatch.setenv(vv._CHECK_CRASH_PAGE_ENV, "3")
+    start = time.monotonic()
+    failed, results = vv.find_failing_pages(
+        str(ref), str(cand), limits, compare_sample_text=False
+    )
+    assert time.monotonic() - start < 30
+    assert failed == [3]
+    by_page = {r.page: r for r in results}
+    assert by_page[3].ok is False
+    assert by_page[3].reason == "render failed"
+    assert not by_page[3].text_ink_lost
+    assert not by_page[3].text_ink_check_failed
+    for page_number in (1, 2, 4):
+        assert by_page[page_number] == serial[page_number - 1]
+
+
+def test_process_pool_worker_hang_times_out_and_fails_closed(tmp_path, monkeypatch):
+    import time
+
+    ref = tmp_path / "hang_ref.pdf"
+    cand = tmp_path / "hang_cand.pdf"
+    _multi_page_dense_pdf(ref)
+    _multi_page_dense_pdf(cand)
+    limits = limits_for_preset("best")
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 0)
+    _failed_serial, serial = vv.find_failing_pages(
+        str(ref), str(cand), limits, compare_sample_text=False
+    )
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
+    monkeypatch.setattr(vv, "_CHECK_PAGE_DEADLINE_S", 3.0)
+    monkeypatch.setenv(vv._CHECK_HANG_PAGE_ENV, "2")
+    start = time.monotonic()
+    failed, results = vv.find_failing_pages(
+        str(ref), str(cand), limits, compare_sample_text=False
+    )
+    assert time.monotonic() - start < 30
+    assert failed == [2]
+    by_page = {r.page: r for r in results}
+    assert by_page[2].ok is False
+    assert by_page[2].reason == "render failed"
+    for page_number in (1, 3, 4):
+        assert by_page[page_number] == serial[page_number - 1]
+    assert vv._CHECK_POOL is None
+
+
+def test_cancel_during_worker_hang_stops_promptly_without_orphans(tmp_path, monkeypatch):
+    import time
+
+    from drawing_pdf_optimiser.errors import OptimiseCancelled
+
+    ref = tmp_path / "cancel_hang_ref.pdf"
+    cand = tmp_path / "cancel_hang_cand.pdf"
+    _multi_page_dense_pdf(ref)
+    _multi_page_dense_pdf(cand)
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
+    monkeypatch.setenv(vv._CHECK_HANG_PAGE_ENV, "1")
+    pool_pids = []
+    original_new_pool = vv._new_check_pool
+
+    def recording_pool(helpers):
+        pool = original_new_pool(helpers)
+        pool_pids.extend(w.pid for w in pool._processes if w.pid is not None)
+        return pool
+
+    monkeypatch.setattr(vv, "_new_check_pool", recording_pool)
+    state = {"cancel": False}
+
+    def progress(_frac, _msg):
+        state["cancel"] = True
+
+    start = time.monotonic()
+    with pytest.raises(OptimiseCancelled):
+        vv.find_failing_pages(
+            str(ref),
+            str(cand),
+            limits_for_preset("best"),
+            compare_sample_text=False,
+            progress=progress,
+            cancel=lambda: state["cancel"],
+        )
+    assert time.monotonic() - start < 30
+    assert vv._CHECK_POOL is None
+    for pid in pool_pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
 def test_cancel_during_parallel_checks_stops_the_run(tmp_path, monkeypatch):
     import time
 
