@@ -613,6 +613,13 @@ def optimise(
             if verify
             else 0
         )
+        # Failed ink checks (exceptions, invalid payloads) are reported apart
+        # from partly checked pages and never counted in the partly total.
+        pages_ink_failed = (
+            sum(1 for r in visual_details if getattr(r, "text_ink_check_failed", False))
+            if verify
+            else 0
+        )
         try:
             # Cached from the visual checks when checks ran. When checks were off
             # this opens the input once, only to count pages for the log line.
@@ -652,6 +659,7 @@ def optimise(
                 "pages_checked": pages_checked,
                 "pages_total": pages_total,
                 "ink_partly_checked_pages": pages_ink_partly,
+                "ink_check_failed_pages": pages_ink_failed,
                 "frozen_worker_starts": worker_starts,
                 "visual_helper_starts": visual_helper_starts,
                 "verify_helper_starts": verify_helper_starts,

@@ -202,8 +202,8 @@ def test_text_ink_checks_every_distinct_box():
         "rotation": 0,
     }
     assert _text_ink_lost(ref, ref, many, 72) is False
-    assert _text_ink_check(ref, ref, many, 72) == (False, False)
-    assert _text_ink_check(ref, ref, payload_page, 72) == (False, False)
+    assert _text_ink_check(ref, ref, many, 72) == (False, False, False)
+    assert _text_ink_check(ref, ref, payload_page, 72) == (False, False, False)
     wide = {
         "rects": [[i, 0, i + 100, 100] for i in range(100)],
         "crop": [0, 0, 200, 200],
@@ -225,7 +225,7 @@ def test_text_ink_checks_every_distinct_box():
     }
     white = np.full((200, 200), 255, dtype=np.uint8)
     assert _text_ink_lost(ref, white, blank_payload, 72) is True
-    assert _text_ink_check(ref, white, blank_payload, 72) == (True, False)
+    assert _text_ink_check(ref, white, blank_payload, 72) == (True, False, False)
     assert _text_ink_lost(ref, ref, payload_page, 72) is False
     assert time.monotonic() - start < 5.0
 
@@ -240,7 +240,7 @@ def test_text_ink_over_raw_cap_fails_closed_partly_checked():
         "crop": [0, 0, 200, 200],
         "rotation": 0,
     }
-    assert _text_ink_check(ref, ref, over, 72) == (True, True)
+    assert _text_ink_check(ref, ref, over, 72) == (True, True, False)
     assert _text_ink_lost(ref, ref, over, 72) is True
 
 
@@ -259,6 +259,7 @@ def test_page_over_raw_cap_falls_back(tmp_path, monkeypatch):
     assert not r.ok
     assert r.text_ink_lost
     assert r.text_ink_partly_checked
+    assert not r.text_ink_check_failed
     assert r.reason == "text ink lost"
 
 
@@ -277,7 +278,7 @@ def test_text_ink_check_60k_rects_stays_fast():
     }
     start = time.monotonic()
     # Identical renders: every one of the 60,000 boxes is summed, none sampled.
-    assert _text_ink_check(ref, ref, payload, 72) == (False, False)
+    assert _text_ink_check(ref, ref, payload, 72) == (False, False, False)
     assert time.monotonic() - start < 5.0
 
 
@@ -485,16 +486,94 @@ def test_text_scan_deadline_is_enforced_inside_the_xobject_walk():
             return None
 
     budget = {
-        "total_left": 20_000,
         "page_left": 200,
         "deadline": time.monotonic() + 0.05,
         "expired": False,
     }
     start = time.monotonic()
-    assert vv._scan_resources_for_font(FakeResources(), budget) is False
+    # A deadline-stopped walk reports completed=False so nobody caches it.
+    assert vv._scan_resources_for_font(FakeResources(), budget) == (False, False)
     assert budget["expired"] is True
     assert examined["count"] < 50
     assert time.monotonic() - start < 2.0
+
+
+def test_truncated_shared_resources_scan_is_not_cached_later_page_finds_text():
+    # Bug shape: an early page sharing a resources object truncates its walk
+    # (here its hard page share runs out after the first dummy form), and the
+    # incomplete False used to be cached, so every later page sharing the
+    # object inherited the miss. Now the truncated result is not cached, the
+    # later page rescans with its own reserved share and finds the text form,
+    # and only that finished walk is cached.
+    import time
+
+    deadline = time.monotonic() + 60.0
+    examined = {"count": 0}
+
+    class FakeFormResources:
+        def __init__(self, *, has_font):
+            self._has_font = has_font
+
+        def get(self, key):
+            if key == "/Font" and self._has_font:
+                return {"F1": object()}
+            return None
+
+    class FakeForm:
+        def __init__(self, *, text):
+            self._text = text
+
+        def get(self, key):
+            if key == "/Subtype":
+                return pikepdf.Name.Form
+            if key == "/Resources":
+                return FakeFormResources(has_font=self._text)
+            return None
+
+    class FakeXObjects:
+        def __init__(self, forms):
+            self._forms = forms
+
+        def __iter__(self):
+            return iter([f"/Fm{i}" for i in range(len(self._forms))])
+
+        def get(self, key):
+            examined["count"] += 1
+            return self._forms[int(key[-1])]
+
+    class FakeResources:
+        def __init__(self, objgen, forms):
+            self.objgen = objgen
+            self._xobjects = FakeXObjects(forms)
+
+        def get(self, key):
+            if key == "/XObject":
+                return self._xobjects
+            return None
+
+    def budget(page_left):
+        return {"page_left": page_left, "deadline": deadline, "expired": False}
+
+    shared = FakeResources((99, 0), [FakeForm(text=False), FakeForm(text=True)])
+    cache: dict = {}
+    # Early page: share of 1 truncates after the dummy form, before the text form.
+    assert vv._resources_have_text_font(shared, cache, budget(1)) is False
+    assert (99, 0) not in cache
+    assert examined["count"] == 1
+    # Later page sharing the object: own reserved share finds the text form.
+    assert vv._resources_have_text_font(shared, cache, budget(200)) is True
+    assert cache[(99, 0)] is True
+    assert examined["count"] == 3
+    # The finished walk is cached: a later page needs no examinations at all.
+    assert vv._resources_have_text_font(shared, cache, budget(0)) is True
+    assert examined["count"] == 3
+    # A finished walk with no text form is cached as False, as before.
+    plain = FakeResources((100, 0), [FakeForm(text=False)])
+    assert vv._resources_have_text_font(plain, cache, budget(200)) is False
+    assert cache[(100, 0)] is False
+    seen = examined["count"]
+    assert vv._resources_have_text_font(plain, cache, budget(0)) is False
+    assert examined["count"] == seen
 
 
 def test_text_page_numbers_scan_is_time_bounded(tmp_path):
@@ -551,6 +630,29 @@ def test_nonfinite_rect_values_fail_closed_for_one_page(tmp_path, monkeypatch):
     )
     assert not r.ok
     assert r.text_ink_lost
+    # An invalid payload is a failed check, reported separately: not partly checked.
+    assert r.text_ink_check_failed
+    assert not r.text_ink_partly_checked
+
+
+def test_ink_check_exception_is_failed_not_partly_checked(tmp_path, monkeypatch):
+    # A page whose ink check raises fails closed as a failed check. It must not
+    # be counted in ink_partly_checked_pages, which is only for over-cap pages.
+    text_pdf = tmp_path / "text.pdf"
+    _text_pdf(text_pdf, white=False)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(vv, "_text_ink_check", boom)
+    r = check_page_visual(
+        str(text_pdf), str(text_pdf), 1, limits_for_preset("good"), compare_sample_text=False
+    )
+    assert not r.ok
+    assert r.text_ink_lost
+    assert r.text_ink_check_failed
+    assert not r.text_ink_partly_checked
+    assert r.reason == "text ink lost"
 
 
 def test_text_page_numbers_shared_resources_and_form_xobject(tmp_path):

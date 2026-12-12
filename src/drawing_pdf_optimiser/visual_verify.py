@@ -273,6 +273,7 @@ class PageVisualResult:
     skipped_render: bool = False
     text_ink_lost: bool = False
     text_ink_partly_checked: bool = False
+    text_ink_check_failed: bool = False
 
 
 # Checking is render-bound, so the number of pages checked is capped. Sets up to
@@ -367,12 +368,19 @@ def _resources_have_font(resources) -> bool:
 # A page scan stops at the first text hit and never examines more than this many
 # XObjects in one resources dictionary, so a page with thousands of XObjects
 # cannot make the scan quadratic in pages times XObjects. The examination budget
-# is spread over the pages of the file (each page reserves an equal share), so
-# early pages cannot starve later ones of their scan. A wall-time budget bounds
-# the whole scan on top of that, enforced inside each page's XObject walk as
-# well as between pages; when it runs out the caller falls back to the default
-# sampling with no text pages at all. Text behind a form XObject past the
-# per-dictionary cap is best effort only.
+# is split evenly over the pages of the file and each page's share is a hard
+# allowance for that page alone: no shared pool is decremented, so early pages
+# cannot spend the examinations later pages reserved. The share is at most the
+# per-dictionary cap and at most the total divided by the page count, so the
+# whole file stays within _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS examinations by
+# construction (for files with more pages than that total, the share is one
+# examination per page and the wall-time budget below is the binding limit).
+# A scan stopped by a limit has not finished: its result is never cached, so
+# later pages sharing that resources object rescan with their own share. A
+# wall-time budget bounds the whole scan on top of that, enforced inside each
+# page's XObject walk as well as between pages; when it runs out the caller
+# falls back to the default sampling with no text pages at all. Text behind a
+# form XObject past the per-dictionary cap is best effort only.
 _TEXT_FONT_SCAN_MAX_XOBJECTS = 200
 _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS = 20_000
 _TEXT_PAGE_SCAN_TIME_BUDGET_S = 2.0
@@ -390,12 +398,18 @@ def _resources_cache_key(resources):
 
 
 def _resources_have_text_font(resources, cache: dict, budget: dict) -> bool:
-    """Font in these resources or in a form XObject under them (capped, cached)."""
+    """Font in these resources or in a form XObject under them (capped, cached).
+
+    Only a finished walk is cached. A walk stopped by a limit (the page share,
+    the per-dictionary cap or the wall-time deadline) may have missed a text
+    form it never reached, so caching its False would poison every later page
+    sharing this resources object.
+    """
     key = _resources_cache_key(resources) if resources is not None else None
     if key is not None and key in cache:
         return cache[key]
-    result = _scan_resources_for_font(resources, budget)
-    if key is not None:
+    result, completed = _scan_resources_for_font(resources, budget)
+    if key is not None and completed:
         cache[key] = result
     return result
 
@@ -411,46 +425,52 @@ def _scan_time_expired(budget: dict) -> bool:
     return False
 
 
-def _scan_resources_for_font(resources, budget: dict) -> bool:
+def _scan_resources_for_font(resources, budget: dict) -> tuple[bool, bool]:
+    """(has_text_font, completed) for one resources dictionary.
+
+    completed is False when a limit stopped the walk before every key was
+    examined and no text form was found: the False result is then provisional
+    and must not be cached. The page share in budget["page_left"] is a hard
+    allowance for this page alone, decremented here and never refilled by
+    other pages.
+    """
     if _resources_have_font(resources):
-        return True
+        return True, True
     try:
         xobjects = resources.get("/XObject") if resources is not None else None
     except Exception:
         xobjects = None
     if xobjects is None:
-        return False
+        return False, True
     examined = 0
     # Walk keys lazily and fetch each value only when examined: listing every
     # value up front costs a wrapper per XObject even when the scan stops at 200.
     try:
         keys = iter(xobjects)
     except Exception:
-        return False
+        return False, True
+    truncated = False
     for key in keys:
         # The wall-time budget is enforced inside the walk, not only between
         # pages: one page with a huge resources dictionary must not run past it
         # just because the between-pages check has not had a turn yet.
         if _scan_time_expired(budget):
+            truncated = True
             break
-        if (
-            examined >= _TEXT_FONT_SCAN_MAX_XOBJECTS
-            or budget["total_left"] <= 0
-            or budget["page_left"] <= 0
-        ):
+        if examined >= _TEXT_FONT_SCAN_MAX_XOBJECTS or budget["page_left"] <= 0:
+            truncated = True
             break
         examined += 1
-        budget["total_left"] -= 1
         budget["page_left"] -= 1
         try:
             value = xobjects.get(key)
             if value.get("/Subtype") == pikepdf.Name.Form and _resources_have_font(
                 value.get("/Resources")
             ):
-                return True
+                return True, True
         except Exception:
             continue
-    return False
+    return False, not truncated
 
 
 def _page_has_text(page, cache: dict, budget: dict) -> bool:
@@ -468,12 +488,13 @@ def text_page_numbers(
 ) -> list[int]:
     """1-based numbers of pages whose resources (or a form XObject) carry a font.
 
-    Identical indirect resources shared by many pages are scanned once. The cache
-    lives for this one call, keyed by object identity inside the opened file. The
-    XObject examination budget is shared across pages with an equal share reserved
-    per page, and the whole scan has a wall-time budget: when it runs out the
-    scan gives up and returns an empty list, so the caller falls back to the
-    default sampling.
+    Identical indirect resources shared by many pages are scanned once, and
+    only a finished walk is cached (see _resources_have_text_font). The cache
+    lives for this one call, keyed by object identity inside the opened file.
+    Each page gets a hard share of the examination budget, reserved for that
+    page alone, so no page can spend another page's share. The whole scan also
+    has a wall-time budget: when it runs out the scan gives up and returns an
+    empty list, so the caller falls back to the default sampling.
     """
     out: list[int] = []
     cache: dict = {}
@@ -485,7 +506,6 @@ def text_page_numbers(
             max(1, _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS // max(1, n_pages)),
         )
         budget = {
-            "total_left": _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS,
             "page_left": share,
             "deadline": started + time_budget_s,
             "expired": False,
@@ -1509,34 +1529,36 @@ def _text_ink_check(
     cand: np.ndarray,
     payload: dict | None,
     dpi: int,
-) -> tuple[bool, bool]:
-    """(ink_lost, partly_checked) for one page. See _text_ink_lost for the idea.
+) -> tuple[bool, bool, bool]:
+    """(ink_lost, partly_checked, check_failed) for one page. See _text_ink_lost.
 
     Every distinct box is summed, each in O(1) through the integral images; no
     box is sampled or skipped, whatever the page density. The raw scan stops
     after _TEXT_INK_MAX_RAW_RECTS entries: a page past that cap is partly
     checked and fails closed (ink lost), so the caller falls back on that page
     alone and records the partly-checked flag in the run log summary.
-    partly_checked is True only in that over-cap case (and for invalid
-    payloads, which also fail closed).
+    partly_checked is True only in that over-cap case. An invalid payload
+    (non-finite values, malformed entries) is a failed check instead: also ink
+    lost and fail closed, but reported separately and never counted as partly
+    checked.
     """
     if not isinstance(payload, dict) or ref.shape != cand.shape:
-        return False, False
+        return False, False, False
     if payload.get("invalid"):
-        return True, True
+        return True, False, True
     rotation = payload.get("rotation", 0)
     if not isinstance(rotation, (int, float)) or not math.isfinite(float(rotation)):
-        return True, True
+        return True, False, True
     if int(rotation) != 0:
-        return False, False
+        return False, False, False
     rects = payload.get("rects") or []
     if not rects:
-        return False, False
+        return False, False, False
     crop = payload.get("crop")
     if crop and len(crop) == 4:
         crop_values = [float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])]
         if not all(math.isfinite(v) for v in crop_values):
-            return True, True
+            return True, False, True
         crop_left, crop_top = crop_values[0], crop_values[3]
     else:
         crop_left = 0.0
@@ -1551,12 +1573,12 @@ def _text_ink_check(
         if raw_seen > _TEXT_INK_MAX_RAW_RECTS:
             # Over the raw cap the page is only partly checked, and it fails
             # closed rather than risking an unchecked box hiding lost text.
-            return True, True
+            return True, True, False
         if not isinstance(rect, (list, tuple)) or len(rect) != 4:
-            return True, True
+            return True, False, True
         left, bottom, right, top = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
         if not all(math.isfinite(v) for v in (left, bottom, right, top)):
-            return True, True
+            return True, False, True
         x0 = max(0, int((left - crop_left) * scale) - 2)
         x1 = min(width, int(np.ceil((right - crop_left) * scale)) + 2)
         y0 = max(0, int((crop_top - top) * scale) - 2)
@@ -1569,7 +1591,7 @@ def _text_ink_check(
         seen.add(box)
         boxes.append(box)
     if not boxes:
-        return False, False
+        return False, False, False
     ref_ink = ref < _TEXT_INK_GREY
     preserved_mask = ref_ink & (cand < _TEXT_INK_GREY)
     ref_integral = _integral_image(ref_ink)
@@ -1580,8 +1602,8 @@ def _text_ink_check(
             continue
         preserved = _integral_box_sum(preserved_integral, x0, y0, x1, y1)
         if preserved < _TEXT_INK_MIN_PRESERVED * ref_count and ref_count - preserved >= _TEXT_INK_MIN_LOSS_PX:
-            return True, False
-    return False, False
+            return True, False, False
+    return False, False, False
 
 
 def _text_ink_lost(
@@ -1599,7 +1621,7 @@ def _text_ink_lost(
     means the text has visually disappeared. Every distinct box is checked; only
     past the raw cap does the page fail closed instead (see _text_ink_check).
     """
-    lost, _partly = _text_ink_check(ref, cand, payload, dpi)
+    lost, _partly, _failed = _text_ink_check(ref, cand, payload, dpi)
     return lost
 
 
@@ -1715,16 +1737,20 @@ def check_page_visual(
     shape_mismatch = bool(cmp.get("shape_mismatch"))
     ink_lost = False
     ink_partly_checked = False
+    ink_check_failed = False
     if not shape_mismatch:
         try:
-            ink_lost, ink_partly_checked = _text_ink_check(
+            ink_lost, ink_partly_checked, ink_check_failed = _text_ink_check(
                 ref_g, cand_g, text_rects_safe(ref_path, idx), limits.verify_dpi
             )
         except Exception:
             # A bad rect value fails only this page closed (it falls back to the
-            # original page); it must not stop the whole run.
+            # original page); it must not stop the whole run. A raised check is
+            # a failed check, reported separately: it is not counted as partly
+            # checked, which is reserved for the over-cap case.
             ink_lost = True
-            ink_partly_checked = True
+            ink_partly_checked = False
+            ink_check_failed = True
 
     ok = text_same
     reason = ""
@@ -1757,6 +1783,7 @@ def check_page_visual(
         skipped_render=False,
         text_ink_lost=ink_lost,
         text_ink_partly_checked=ink_partly_checked,
+        text_ink_check_failed=ink_check_failed,
     )
 
 
