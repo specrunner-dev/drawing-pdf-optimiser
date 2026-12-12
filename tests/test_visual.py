@@ -184,7 +184,7 @@ def test_text_ink_lost_fails_even_when_pixel_diff_is_small(tmp_path):
     assert not same.text_ink_lost
 
 
-def test_text_ink_caps_huge_rect_lists_fast():
+def test_text_ink_checks_every_distinct_box():
     import time
 
     ref = np.full((200, 200), 255, dtype=np.uint8)
@@ -194,15 +194,15 @@ def test_text_ink_caps_huge_rect_lists_fast():
     # 50,000 copies of one page-sized box dedupe to one box and stay fast.
     dupes = {"rects": [[0, 0, 200, 200]] * 50_000, "crop": [0, 0, 200, 200], "rotation": 0}
     assert _text_ink_lost(ref, ref, dupes, 72) is False
-    # Over the rect count cap a deterministic sample is checked, never skipped:
-    # an identical candidate still passes, marked partly checked.
+    # Over the old 5,000 sampling cap every box is still checked (no sampling,
+    # no partly-checked flag): an identical candidate passes fully checked.
     many = {
         "rects": [[i % 190, (i // 190) % 190, (i % 190) + 5, ((i // 190) % 190) + 5] for i in range(6001)],
         "crop": [0, 0, 200, 200],
         "rotation": 0,
     }
     assert _text_ink_lost(ref, ref, many, 72) is False
-    assert _text_ink_check(ref, ref, many, 72) == (False, True)
+    assert _text_ink_check(ref, ref, many, 72) == (False, False)
     assert _text_ink_check(ref, ref, payload_page, 72) == (False, False)
     wide = {
         "rects": [[i, 0, i + 100, 100] for i in range(100)],
@@ -210,8 +210,8 @@ def test_text_ink_caps_huge_rect_lists_fast():
         "rotation": 0,
     }
     assert _text_ink_lost(ref, ref, wide, 72) is False
-    # A blank candidate over the cap is still flagged when sampled boxes cover
-    # the lost ink (skipping the check over the cap was the gap this closes).
+    # A blank candidate over the old cap is still flagged because every box is
+    # checked (sampling over the cap was the gap this closes).
     # Boxes over the dark block (PDF y 120..150 is pixel rows 50..80 from the top)
     # come first, then filler boxes elsewhere to pass the cap.
     inside = [
@@ -225,8 +225,59 @@ def test_text_ink_caps_huge_rect_lists_fast():
     }
     white = np.full((200, 200), 255, dtype=np.uint8)
     assert _text_ink_lost(ref, white, blank_payload, 72) is True
-    assert _text_ink_check(ref, white, blank_payload, 72) == (True, True)
+    assert _text_ink_check(ref, white, blank_payload, 72) == (True, False)
     assert _text_ink_lost(ref, ref, payload_page, 72) is False
+    assert time.monotonic() - start < 5.0
+
+
+def test_text_ink_over_raw_cap_fails_closed_partly_checked():
+    # Past the raw entry cap the page is partly checked and fails closed, even
+    # when both renders are identical: at that size an unchecked box could hide
+    # lost text, so the page falls back instead.
+    ref = np.full((200, 200), 255, dtype=np.uint8)
+    over = {
+        "rects": [[0, 0, 10, 10]] * (vv._TEXT_INK_MAX_RAW_RECTS + 1),
+        "crop": [0, 0, 200, 200],
+        "rotation": 0,
+    }
+    assert _text_ink_check(ref, ref, over, 72) == (True, True)
+    assert _text_ink_lost(ref, ref, over, 72) is True
+
+
+def test_page_over_raw_cap_falls_back(tmp_path, monkeypatch):
+    text_pdf = tmp_path / "text.pdf"
+    _text_pdf(text_pdf, white=False)
+    over = {
+        "rects": [[0, 0, 10, 10]] * (vv._TEXT_INK_MAX_RAW_RECTS + 1),
+        "crop": None,
+        "rotation": 0,
+    }
+    monkeypatch.setattr(vv, "text_rects_safe", lambda *a, **k: over)
+    r = check_page_visual(
+        str(text_pdf), str(text_pdf), 1, limits_for_preset("good"), compare_sample_text=False
+    )
+    assert not r.ok
+    assert r.text_ink_lost
+    assert r.text_ink_partly_checked
+    assert r.reason == "text ink lost"
+
+
+def test_text_ink_check_60k_rects_stays_fast():
+    import time
+
+    ref = np.full((300, 300), 255, dtype=np.uint8)
+    ref[::4, ::4] = 0
+    payload = {
+        "rects": [
+            [i % 250, (i // 250) % 240, (i % 250) + 5, ((i // 250) % 240) + 5]
+            for i in range(60_000)
+        ],
+        "crop": [0, 0, 300, 300],
+        "rotation": 0,
+    }
+    start = time.monotonic()
+    # Identical renders: every one of the 60,000 boxes is summed, none sampled.
+    assert _text_ink_check(ref, ref, payload, 72) == (False, False)
     assert time.monotonic() - start < 5.0
 
 
@@ -256,9 +307,10 @@ def _dense_text_pdf(path, *, rows=80, cols=80, xstep=7.4, ystep=9.5, size=6) -> 
     pdf.close()
 
 
-def test_dense_text_page_over_rect_cap_does_not_fall_back(tmp_path):
-    # Regression: pages with more text rects than the ink cap fell back with
-    # "text ink lost" even when the output rendered identically.
+def test_dense_text_page_over_5000_rects_does_not_fall_back(tmp_path):
+    # Regression: pages with thousands of text rects fell back with
+    # "text ink lost" even when the output rendered identically. Every box is
+    # checked now, so an identical dense page passes fully checked.
     path = tmp_path / "dense.pdf"
     _dense_text_pdf(path)
     payload = text_rects_safe(str(path), 0)
@@ -269,10 +321,10 @@ def test_dense_text_page_over_rect_cap_does_not_fall_back(tmp_path):
     )
     assert r.ok
     assert not r.text_ink_lost
-    assert r.text_ink_partly_checked
+    assert not r.text_ink_partly_checked
 
 
-def test_very_dense_text_page_over_rect_cap_still_passes(tmp_path):
+def test_very_dense_text_page_over_15000_rects_still_passes(tmp_path):
     path = tmp_path / "very_dense.pdf"
     _dense_text_pdf(path, rows=125, cols=160, xstep=3.7, ystep=6.0, size=4)
     payload = text_rects_safe(str(path), 0)
@@ -283,7 +335,21 @@ def test_very_dense_text_page_over_rect_cap_still_passes(tmp_path):
     )
     assert r.ok
     assert not r.text_ink_lost
-    assert r.text_ink_partly_checked
+    assert not r.text_ink_partly_checked
+
+
+def test_dense_text_page_about_60000_rects_passes_fully_checked(tmp_path):
+    path = tmp_path / "dense60k.pdf"
+    _dense_text_pdf(path, rows=250, cols=240, xstep=2.45, ystep=3.0, size=4)
+    payload = text_rects_safe(str(path), 0)
+    assert payload is not None
+    assert len(payload["rects"]) > 50_000
+    r = check_page_visual(
+        str(path), str(path), 1, limits_for_preset("best"), compare_sample_text=False
+    )
+    assert r.ok
+    assert not r.text_ink_lost
+    assert not r.text_ink_partly_checked
 
 
 def _room_label_pdf(path, *, hide: bool) -> None:
@@ -314,10 +380,70 @@ def _room_label_pdf(path, *, hide: bool) -> None:
     pdf.close()
 
 
+def _labelled_dense_pdf(path, *, hide: bool, label_after: int, filler_count: int) -> None:
+    """Room label after ``label_after`` filler runs, then the rest of the fillers.
+
+    PDFium returns text rects in content order, so the label box lands at index
+    ``label_after`` in the rect list the ink check sees.
+    """
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(612, 792))
+    font = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.Type1,
+            BaseFont=pikepdf.Name.Helvetica,
+            Encoding=pikepdf.Name.WinAnsiEncoding,
+        )
+    )
+    page.obj.Resources = pikepdf.Dictionary(
+        Font=pikepdf.Dictionary(F1=font),
+        ProcSet=pikepdf.Array([pikepdf.Name.PDF, pikepdf.Name.Text]),
+    )
+    parts = []
+    for i in range(filler_count):
+        if i == label_after:
+            parts.append(b"BT /F1 9 Tf 50 700 Td (Room 101) Tj ET\n")
+        x = 10 + (i % 240) * 2.45
+        y = 640 - (i // 240) * 3.0
+        parts.append(f"BT /F1 4 Tf 1 0 0 1 {x:.2f} {y:.2f} Tm (x) Tj ET\n".encode())
+    if label_after >= filler_count:
+        parts.append(b"BT /F1 9 Tf 50 700 Td (Room 101) Tj ET\n")
+    if hide:
+        parts.append(b"1 1 1 rg 45 695 120 25 re f\n")
+    page.obj.Contents = pdf.make_stream(b"".join(parts))
+    pdf.save(path)
+    pdf.close()
+
+
+def test_hidden_label_at_formerly_skipped_index_fails_all_presets(tmp_path):
+    # Indices 9 of 6,000 and 100 of 60,000 are boxes the old evenly spaced
+    # 5,000 sample never picked. With every box checked, a label hidden at
+    # either index fails on every preset, not only where the pixel budget or
+    # the displacement limit happens to trip first.
+    for label_after, filler_count in ((9, 6_000), (100, 60_000)):
+        ref = tmp_path / f"room_ref_{label_after}.pdf"
+        cand = tmp_path / f"room_hidden_{label_after}.pdf"
+        _labelled_dense_pdf(ref, hide=False, label_after=label_after, filler_count=filler_count)
+        _labelled_dense_pdf(cand, hide=True, label_after=label_after, filler_count=filler_count)
+        payload = text_rects_safe(str(ref), 0)
+        assert payload is not None
+        assert len(payload["rects"]) > filler_count
+        wide = [i for i, r in enumerate(payload["rects"]) if r[2] - r[0] > 30]
+        assert wide == [label_after]
+        for preset in ("good", "better", "best"):
+            r = check_page_visual(
+                str(ref), str(cand), 1, limits_for_preset(preset), compare_sample_text=False
+            )
+            assert not r.ok, f"{preset} at index {label_after}"
+            assert r.text_ink_lost, f"{preset} at index {label_after}"
+            assert not r.text_ink_partly_checked, f"{preset} at index {label_after}"
+
+
 def test_hidden_label_over_rect_cap_is_flagged(tmp_path):
     # Repro shape: one small label hidden under a white rect on a page carrying
     # over 6000 text rects. The pixel loss is tiny, so only the ink check sees it,
-    # and sampling over the cap must not skip the label box.
+    # and every box being checked must not skip the label box.
     ref = tmp_path / "room_ref.pdf"
     cand = tmp_path / "room_hidden.pdf"
     _room_label_pdf(ref, hide=False)
@@ -331,6 +457,44 @@ def test_hidden_label_over_rect_cap_is_flagged(tmp_path):
     assert r.px_not_explained < 500
     assert not r.ok
     assert r.text_ink_lost
+    assert not r.text_ink_partly_checked
+
+
+def test_text_scan_deadline_is_enforced_inside_the_xobject_walk():
+    # The wall-time budget must stop a single page's walk mid-way, not only be
+    # noticed between pages: a slow key source is abandoned once the deadline
+    # passes, after examining only a few of its 200 allowed XObjects.
+    import time
+
+    examined = {"count": 0}
+
+    class SlowKeys:
+        def __iter__(self):
+            for i in range(200):
+                time.sleep(0.02)
+                yield f"/X{i}"
+
+        def get(self, key):
+            examined["count"] += 1
+            raise KeyError(key)
+
+    class FakeResources:
+        def get(self, key):
+            if key == "/XObject":
+                return SlowKeys()
+            return None
+
+    budget = {
+        "total_left": 20_000,
+        "page_left": 200,
+        "deadline": time.monotonic() + 0.05,
+        "expired": False,
+    }
+    start = time.monotonic()
+    assert vv._scan_resources_for_font(FakeResources(), budget) is False
+    assert budget["expired"] is True
+    assert examined["count"] < 50
+    assert time.monotonic() - start < 2.0
 
 
 def test_text_page_numbers_scan_is_time_bounded(tmp_path):

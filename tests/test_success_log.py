@@ -142,6 +142,30 @@ def test_file_name_is_capped_in_log_lines():
     assert len(token.group(1)) == 200
 
 
+def test_bad_ink_partly_count_writes_question_mark_not_dropped():
+    # A count that cannot be read as an int becomes "?" so the success line is
+    # still written instead of the whole line being dropped.
+    for bad in ("lots", None, object(), float("nan")):
+        path = run_log.log_success(
+            preset="good",
+            checks_on=True,
+            pages_checked=3,
+            pages_total=3,
+            pages_ink_partly_checked=bad,
+            bytes_in=100,
+            bytes_out=50,
+            elapsed_s=0.1,
+            file_name="plans.pdf",
+            version="1.1.0b1",
+        )
+        assert path is not None
+    lines = _success_lines()
+    assert len(lines) == 4
+    for line in lines:
+        assert "ink_partly_checked_pages=?" in line
+        assert "pages_checked=3/3" in line
+
+
 def test_log_success_never_raises(monkeypatch, tmp_path):
     blocker = tmp_path / "file-not-folder"
     blocker.write_text("x")

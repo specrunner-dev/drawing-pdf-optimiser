@@ -369,8 +369,10 @@ def _resources_have_font(resources) -> bool:
 # cannot make the scan quadratic in pages times XObjects. The examination budget
 # is spread over the pages of the file (each page reserves an equal share), so
 # early pages cannot starve later ones of their scan. A wall-time budget bounds
-# the whole scan on top of that; when it runs out the caller falls back to the
-# default sampling with no text pages at all.
+# the whole scan on top of that, enforced inside each page's XObject walk as
+# well as between pages; when it runs out the caller falls back to the default
+# sampling with no text pages at all. Text behind a form XObject past the
+# per-dictionary cap is best effort only.
 _TEXT_FONT_SCAN_MAX_XOBJECTS = 200
 _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS = 20_000
 _TEXT_PAGE_SCAN_TIME_BUDGET_S = 2.0
@@ -398,6 +400,17 @@ def _resources_have_text_font(resources, cache: dict, budget: dict) -> bool:
     return result
 
 
+def _scan_time_expired(budget: dict) -> bool:
+    """True once the scan deadline has passed; stamps the budget so callers stop."""
+    if budget.get("expired"):
+        return True
+    deadline = budget.get("deadline")
+    if deadline is not None and time.monotonic() > deadline:
+        budget["expired"] = True
+        return True
+    return False
+
+
 def _scan_resources_for_font(resources, budget: dict) -> bool:
     if _resources_have_font(resources):
         return True
@@ -415,6 +428,11 @@ def _scan_resources_for_font(resources, budget: dict) -> bool:
     except Exception:
         return False
     for key in keys:
+        # The wall-time budget is enforced inside the walk, not only between
+        # pages: one page with a huge resources dictionary must not run past it
+        # just because the between-pages check has not had a turn yet.
+        if _scan_time_expired(budget):
+            break
         if (
             examined >= _TEXT_FONT_SCAN_MAX_XOBJECTS
             or budget["total_left"] <= 0
@@ -469,13 +487,20 @@ def text_page_numbers(
         budget = {
             "total_left": _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS,
             "page_left": share,
+            "deadline": started + time_budget_s,
+            "expired": False,
         }
         for i, page in enumerate(pdf.pages):
             if time.monotonic() - started > time_budget_s:
                 return []
             budget["page_left"] = share
+            budget["expired"] = False
             if _page_has_text(page, cache, budget):
                 out.append(i + 1)
+            # A budget that ran out mid-walk discards the partial scan, exactly
+            # like one that runs out between pages.
+            if budget.get("expired") or _scan_time_expired(budget):
+                return []
     return out
 
 
@@ -1457,14 +1482,16 @@ _TEXT_INK_GREY = 170
 _TEXT_INK_MIN_REF_PX = 30
 _TEXT_INK_MIN_LOSS_PX = 15
 _TEXT_INK_MIN_PRESERVED = 0.4
-# Bounds that keep a hostile or broken rect list from turning the ink check into
-# the slowest step of the run, without ever skipping the check. At most this many
-# distinct boxes are checked per page: over the cap an evenly spaced deterministic
-# sample of that size is checked instead (each box is O(1) through the integral
-# images, so total area no longer matters). The raw scan also stops at a fixed
-# number of entries. Sampling or truncation marks the page partly checked.
-_TEXT_INK_MAX_RECTS = 5000
-_TEXT_INK_MAX_RAW_RECTS = 50_000
+# Every distinct box is checked: each one is an O(1) integral-image lookup, so
+# sampling would only create gaps a lost label could hide in (on a dense page
+# any single lost label has roughly a 1 - sampled/count chance of being
+# missed). The one bound is a raw entry cap high enough that real sheets never
+# reach it (real dense sheets carry tens of thousands of rects, not hundreds of
+# thousands). Past it the page is partly checked and fails closed, which is
+# safe at that size. There is no area cap: a lookup costs the same whatever the
+# box size, so an area limit could only skip boxes, and it must not be able to
+# fire on normal dense sheets.
+_TEXT_INK_MAX_RAW_RECTS = 500_000
 
 
 def _integral_image(mask: np.ndarray) -> np.ndarray:
@@ -1485,11 +1512,13 @@ def _text_ink_check(
 ) -> tuple[bool, bool]:
     """(ink_lost, partly_checked) for one page. See _text_ink_lost for the idea.
 
-    The check never skips over a cap. At most _TEXT_INK_MAX_RECTS distinct boxes
-    are summed per page; over that, an evenly spaced deterministic sample of
-    that size is summed instead, and the raw scan stops after
-    _TEXT_INK_MAX_RAW_RECTS entries. Either bound marks the page partly checked
-    so the caller can record that the page was not fully ink-checked.
+    Every distinct box is summed, each in O(1) through the integral images; no
+    box is sampled or skipped, whatever the page density. The raw scan stops
+    after _TEXT_INK_MAX_RAW_RECTS entries: a page past that cap is partly
+    checked and fails closed (ink lost), so the caller falls back on that page
+    alone and records the partly-checked flag in the run log summary.
+    partly_checked is True only in that over-cap case (and for invalid
+    payloads, which also fail closed).
     """
     if not isinstance(payload, dict) or ref.shape != cand.shape:
         return False, False
@@ -1516,13 +1545,13 @@ def _text_ink_check(
     height, width = ref.shape
     boxes: list[tuple[int, int, int, int]] = []
     seen: set[tuple[int, int, int, int]] = set()
-    partly = False
     raw_seen = 0
     for rect in rects:
         raw_seen += 1
         if raw_seen > _TEXT_INK_MAX_RAW_RECTS:
-            partly = True
-            break
+            # Over the raw cap the page is only partly checked, and it fails
+            # closed rather than risking an unchecked box hiding lost text.
+            return True, True
         if not isinstance(rect, (list, tuple)) or len(rect) != 4:
             return True, True
         left, bottom, right, top = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
@@ -1540,28 +1569,19 @@ def _text_ink_check(
         seen.add(box)
         boxes.append(box)
     if not boxes:
-        return False, partly
-    if len(boxes) > _TEXT_INK_MAX_RECTS:
-        partly = True
-        last = len(boxes) - 1
-        sampled = [
-            boxes[round(i * last / (_TEXT_INK_MAX_RECTS - 1))]
-            for i in range(_TEXT_INK_MAX_RECTS)
-        ]
-    else:
-        sampled = boxes
+        return False, False
     ref_ink = ref < _TEXT_INK_GREY
     preserved_mask = ref_ink & (cand < _TEXT_INK_GREY)
     ref_integral = _integral_image(ref_ink)
     preserved_integral = _integral_image(preserved_mask)
-    for x0, y0, x1, y1 in sampled:
+    for x0, y0, x1, y1 in boxes:
         ref_count = _integral_box_sum(ref_integral, x0, y0, x1, y1)
         if ref_count < _TEXT_INK_MIN_REF_PX:
             continue
         preserved = _integral_box_sum(preserved_integral, x0, y0, x1, y1)
         if preserved < _TEXT_INK_MIN_PRESERVED * ref_count and ref_count - preserved >= _TEXT_INK_MIN_LOSS_PX:
-            return True, partly
-    return False, partly
+            return True, False
+    return False, False
 
 
 def _text_ink_lost(
@@ -1576,8 +1596,8 @@ def _text_ink_lost(
     it is only painted in (nearly) the background colour. So each run box from the
     original is compared in the two renders: of the dark pixels the original has in
     the box, fewer than 40% still dark in the output (with a real absolute loss)
-    means the text has visually disappeared. Over the rect cap a deterministic
-    sample of boxes is checked instead of all of them (see _text_ink_check).
+    means the text has visually disappeared. Every distinct box is checked; only
+    past the raw cap does the page fail closed instead (see _text_ink_check).
     """
     lost, _partly = _text_ink_check(ref, cand, payload, dpi)
     return lost

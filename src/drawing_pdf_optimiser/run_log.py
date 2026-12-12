@@ -302,6 +302,17 @@ def _append_log_text(body: str, path: Path) -> None:
         pass
 
 
+def _count_token(value) -> str:
+    """A count for the summary line, or '?' when it cannot be read as an int.
+
+    A bad count must not drop the whole success line, so this never raises.
+    """
+    try:
+        return str(int(value))
+    except (TypeError, ValueError, OverflowError):
+        return "?"
+
+
 def log_success(
     *,
     preset: str | None = None,
@@ -323,14 +334,17 @@ def log_success(
     try:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S %z")
         name = _safe_file_name(file_name)
-        elapsed = f"{float(elapsed_s):.1f}" if elapsed_s is not None else "?"
+        try:
+            elapsed = f"{float(elapsed_s):.1f}" if elapsed_s is not None else "?"
+        except (TypeError, ValueError, OverflowError):
+            elapsed = "?"
         line = (
             f"=== {stamp} success"
             f" version={version or '?'}"
             f" preset={preset or '?'}"
             f" checks={'on' if checks_on else 'off'}"
-            f" pages_checked={int(pages_checked)}/{int(pages_total)}"
-            f" ink_partly_checked_pages={int(pages_ink_partly_checked)}"
+            f" pages_checked={_count_token(pages_checked)}/{_count_token(pages_total)}"
+            f" ink_partly_checked_pages={_count_token(pages_ink_partly_checked)}"
             f" size_in={bytes_in if bytes_in is not None else '?'}"
             f" size_out={bytes_out if bytes_out is not None else '?'}"
             f" elapsed_s={elapsed}"
