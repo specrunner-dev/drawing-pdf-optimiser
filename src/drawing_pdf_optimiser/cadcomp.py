@@ -598,11 +598,12 @@ def terminate_active_cadcomp_pool() -> None:
             _TERMINATING_CADCOMP_POOL = None
 
 
-def kill_active_cadcomp_pool() -> None:
-    """Last-resort SIGKILL for cadcomp workers at exit, bounded per worker.
+def kill_active_cadcomp_pool(*, timeout_s: float = 2.0) -> None:
+    """Last-resort SIGKILL for cadcomp workers at exit.
 
     Used by the GUI atexit path after the bounded terminate wait: a
-    worker ignoring SIGTERM must not outlive the interpreter.
+    worker ignoring SIGTERM must not outlive the interpreter. The join
+    wait across all workers shares the single timeout_s budget.
     """
     pool = _TERMINATING_CADCOMP_POOL or _ACTIVE_CADCOMP_POOL
     if pool is None:
@@ -615,9 +616,13 @@ def kill_active_cadcomp_pool() -> None:
         except Exception:
             continue
         killed.append(proc)
+    deadline = time.monotonic() + max(0.0, timeout_s)
     for proc in killed:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            proc.join(timeout=2.0)
+            proc.join(timeout=remaining)
         except Exception:
             pass
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import multiprocessing as mp
+import os
 import sys
 import threading
 import time
@@ -542,3 +543,66 @@ def test_kill_active_cadcomp_pool_kills_workers(monkeypatch):
     cadcomp.kill_active_cadcomp_pool()
     assert proc.killed
     assert proc.joined
+
+
+class _SlowJoinProc:
+    def __init__(self):
+        self.killed = False
+        self.join_timeouts: list = []
+
+    def kill(self):
+        self.killed = True
+
+    def join(self, timeout=None):
+        self.join_timeouts.append(timeout)
+        time.sleep(0.15)
+
+
+def test_kill_processes_bounded_shares_one_deadline():
+    # The join budget is one shared deadline for the whole list, so the
+    # total kill wait stays within budget however many workers there are.
+    procs = [_SlowJoinProc() for _ in range(4)]
+    start = time.monotonic()
+    vv._kill_processes_bounded(procs, timeout_s=0.5)
+    assert time.monotonic() - start < 1.0
+    timeouts = [proc.join_timeouts[0] for proc in procs]
+    assert all(t is not None and t <= 0.5 for t in timeouts)
+    assert timeouts[1] < timeouts[0]
+    assert timeouts[-1] < timeouts[0] / 2
+
+
+def _recycled_label_worker(task):
+    _ref, _cand, page, _limits, _compare = task
+    if page == 3:
+        os._exit(3)
+    if page == 4:
+        time.sleep(30)
+    return _valid_payload(page)
+
+
+def test_per_page_labels_hold_after_worker_recycling(
+    monkeypatch, synthetic_vector_pdf
+):
+    # maxtasksperchild=1 recycles every worker after one task. Pages 1-2
+    # pass on the original workers; page 3 crashes and page 4 hangs, both
+    # on replacement workers, which must still receive the page registry
+    # through the pool initializer args to label per page correctly.
+    monkeypatch.setattr(vv, "_CHECK_POOL_MAXTASKS_PER_CHILD", 1)
+    monkeypatch.setattr(vv, "_CHECK_PAGE_WORKER", _recycled_label_worker)
+    monkeypatch.setattr(vv, "_CHECK_PAGE_DEADLINE_S", 4.0)
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
+    start = time.monotonic()
+    failed, results = vv.find_failing_pages(
+        str(synthetic_vector_pdf),
+        str(synthetic_vector_pdf),
+        limits_for_preset("best"),
+        pages=[1, 2, 3, 4],
+        compare_sample_text=False,
+    )
+    assert time.monotonic() - start < 60
+    assert failed == [3, 4]
+    by_page = {r.page: r for r in results}
+    assert by_page[1].ok
+    assert by_page[2].ok
+    assert by_page[3].reason == "check worker crashed"
+    assert by_page[4].reason == "page check timed out"

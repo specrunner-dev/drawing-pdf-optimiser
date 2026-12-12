@@ -2441,8 +2441,13 @@ def _terminate_check_pool(pool=None) -> None:
         _TERMINATING_CHECK_POOL = None
 
 
-def _kill_processes_bounded(procs: list) -> None:
-    """SIGKILL each process, then wait briefly per process for exit."""
+def _kill_processes_bounded(procs: list, *, timeout_s: float = 2.0) -> None:
+    """SIGKILL each process, then share one bounded wait for their exits.
+
+    The join budget is a single deadline for the whole list, not per
+    process, so the caller's total wait stays within timeout_s however
+    many workers there are.
+    """
     killed = []
     for proc in procs:
         try:
@@ -2450,23 +2455,28 @@ def _kill_processes_bounded(procs: list) -> None:
         except Exception:
             continue
         killed.append(proc)
+    deadline = time.monotonic() + max(0.0, timeout_s)
     for proc in killed:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
             join = getattr(proc, "join", None)
             if callable(join):
-                join(timeout=2.0)
+                join(timeout=remaining)
             else:
-                proc.wait(timeout=2.0)
+                proc.wait(timeout=remaining)
         except Exception:
             pass
 
 
-def kill_active_worker_processes() -> None:
+def kill_active_worker_processes(*, timeout_s: float = 2.0) -> None:
     """Last-resort SIGKILL for check-pool and frozen workers at exit.
 
     Used by the GUI atexit path after the bounded terminate wait: a
     worker ignoring SIGTERM must not outlive the interpreter. Covers a
-    pool still inside termination via _TERMINATING_CHECK_POOL.
+    pool still inside termination via _TERMINATING_CHECK_POOL. The
+    join wait across all workers shares the timeout_s budget.
     """
     procs: list = []
     pool = _TERMINATING_CHECK_POOL or _CHECK_POOL
@@ -2480,7 +2490,7 @@ def kill_active_worker_processes() -> None:
             proc = getattr(worker, attr, None)
             if proc is not None and not any(known is proc for known in procs):
                 procs.append(proc)
-    _kill_processes_bounded(procs)
+    _kill_processes_bounded(procs, timeout_s=timeout_s)
 
 
 def _run_bounded_quietly(fn, *, timeout_s: float) -> bool:
@@ -2500,20 +2510,29 @@ def _run_bounded_quietly(fn, *, timeout_s: float) -> bool:
     return not thread.is_alive()
 
 
-def _new_check_pool(helpers: int):
+_CHECK_POOL_MAXTASKS_PER_CHILD = 100
+
+
+def _new_check_pool(helpers: int, registry=None):
     """A fresh process pool for one check pass, sized to helpers.
 
     Spawn on every platform: no fork from this multi-threaded process (which
     can deadlock on locks held by other threads), and each pool's workers
     exec fresh with the current environment. Per-pass pools let cancel
     terminate workers promptly and keep no stale worker state between passes.
+    The page registry travels in the pool initializer args, which the pool
+    reuses for replacement workers after maxtasksperchild recycling, so
+    per-page labels keep working for recycled workers too. When registry
+    is not passed, the pending global set by the running pass is used.
     """
+    if registry is None:
+        registry = _PENDING_WORKER_REGISTRY
     ctx = mp.get_context("spawn")
     return ctx.Pool(
         processes=helpers,
         initializer=_init_check_worker,
-        initargs=(_PENDING_WORKER_REGISTRY,),
-        maxtasksperchild=100,
+        initargs=(registry,),
+        maxtasksperchild=_CHECK_POOL_MAXTASKS_PER_CHILD,
     )
 
 
@@ -2643,17 +2662,29 @@ def find_failing_pages(
             )
         except Exception:
             worker_registry = None
-        # Workers receive the registry through the pool initializer;
-        # _new_check_pool reads this pending global. It is cleared as
-        # soon as the pool exists, because the workers already hold it.
+        # Workers receive the registry through the pool initializer args,
+        # passed explicitly and kept there for the pool's lifetime:
+        # replacement workers after maxtasksperchild recycling are spawned
+        # from the pool's stored initializer args, so they must find the
+        # registry there, not in a pending global cleared after creation.
+        # The pending global mirrors it only during creation (older test
+        # seams wrapping the factory with one argument read it).
         _PENDING_WORKER_REGISTRY = worker_registry
         try:
-            pool = _new_check_pool(helpers)
+            try:
+                pool = _new_check_pool(helpers, worker_registry)
+            except TypeError:
+                pool = _new_check_pool(helpers)
         except Exception:
             _PENDING_WORKER_REGISTRY = None
             _CHECK_PASS_ACTIVE = False
             return False
         _PENDING_WORKER_REGISTRY = None
+        try:
+            pool._initializer = _init_check_worker
+            pool._initargs = (worker_registry,)
+        except Exception:
+            pass
         _CHECK_POOL = pool
         _CHECK_POOL_HELPERS = helpers
         tracked_workers: list = []

@@ -1243,12 +1243,13 @@ def test_terminate_check_pool_after_crash_is_bounded():
     assert fake._pool[0].killed
 
 
-def _new_recycled_pool(helpers):
+def _new_recycled_pool(helpers, registry=None):
     """Check pool that recycles each worker after one task (clean exit 0)."""
     ctx = vv.mp.get_context("spawn")
     return ctx.Pool(
         processes=helpers,
         initializer=vv._init_check_worker,
+        initargs=(registry,),
         maxtasksperchild=1,
     )
 

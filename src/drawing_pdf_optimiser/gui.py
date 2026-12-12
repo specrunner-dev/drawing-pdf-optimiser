@@ -1681,7 +1681,12 @@ def _shutdown_pools() -> None:
 
 
 _POOL_SHUTDOWN_THREAD: threading.Thread | None = None
+# Atexit budget, worst case per stage: terminate join, then the shared
+# SIGKILL join across all pool workers, then a final join of the shutdown
+# thread. Total bounded wait at exit is the sum (3 + 2 + 2 = 7 s), never
+# the much longer worst case of unbounded termination alone.
 _POOL_SHUTDOWN_JOIN_TIMEOUT_S = 3.0
+_POOL_SHUTDOWN_KILL_TIMEOUT_S = 2.0
 _POOL_SHUTDOWN_KILL_JOIN_TIMEOUT_S = 2.0
 
 
@@ -1722,13 +1727,18 @@ def _on_app_exit() -> None:
 
 
 def _kill_active_pools() -> None:
-    """SIGKILL pool workers that ignored the terminate request."""
+    """SIGKILL pool workers that ignored the terminate request.
+
+    Both pool families share the same kill budget constant, so the kill
+    stage waits at most _POOL_SHUTDOWN_KILL_TIMEOUT_S in total per family
+    (each family's worker joins share that one deadline).
+    """
     try:
-        kill_active_cadcomp_pool()
+        kill_active_cadcomp_pool(timeout_s=_POOL_SHUTDOWN_KILL_TIMEOUT_S)
     except Exception:
         pass
     try:
-        kill_active_worker_processes()
+        kill_active_worker_processes(timeout_s=_POOL_SHUTDOWN_KILL_TIMEOUT_S)
     except Exception:
         pass
 
@@ -1741,7 +1751,11 @@ def _on_app_exit_at_exit() -> None:
     pool) completes before the process exits instead of being abandoned
     when the daemon thread is cut off. If termination is still stuck
     after the bounded wait, escalate to SIGKILL and join briefly again,
-    so a worker ignoring SIGTERM cannot outlive the interpreter.
+    so a worker ignoring SIGTERM cannot outlive the interpreter. The
+    stages share one consistent budget (terminate join, shared kill
+    join, final thread join; see the _POOL_SHUTDOWN_* constants), so
+    the atexit wait always finishes within that total even though
+    unbounded termination alone could take far longer.
     """
     _begin_app_exit()
     thread = _start_pool_shutdown()
