@@ -40,9 +40,10 @@ from .io_util import (
     file_identity,
 )
 from .presets import PRESETS, PresetName, normalise_preset
-from .run_log import log_failure, redact_exception_paths, redact_network_paths, redact_path
+from .run_log import log_failure, log_success, redact_exception_paths, redact_network_paths, redact_path
 from .verify_checks import verify_output
 from .visual_verify import (
+    _ensure_page_sizes,
     find_failing_pages,
     frozen_worker_process_starts,
     limits_for_preset,
@@ -605,6 +606,39 @@ def optimise(
         if skip_phrase:
             msg = f"{msg} {skip_phrase}".strip()
         worker_starts = frozen_worker_process_starts() - worker_starts_before
+        elapsed_s = time.monotonic() - t0
+        pages_checked = len(visual_details) if verify else 0
+        pages_ink_partly = (
+            sum(1 for r in visual_details if getattr(r, "text_ink_partly_checked", False))
+            if verify
+            else 0
+        )
+        # Failed ink checks (exceptions, invalid payloads) are reported apart
+        # from partly checked pages and never counted in the partly total.
+        pages_ink_failed = (
+            sum(1 for r in visual_details if getattr(r, "text_ink_check_failed", False))
+            if verify
+            else 0
+        )
+        try:
+            # Cached from the visual checks when checks ran. When checks were off
+            # this opens the input once, only to count pages for the log line.
+            pages_total = len(_ensure_page_sizes(in_path))
+        except Exception:
+            pages_total = pages_checked
+        log_success(
+            preset=preset_key,
+            checks_on=bool(verify),
+            pages_checked=pages_checked,
+            pages_total=pages_total,
+            pages_ink_partly_checked=pages_ink_partly,
+            pages_ink_check_failed=pages_ink_failed,
+            bytes_in=bytes_in,
+            bytes_out=bytes_out,
+            elapsed_s=elapsed_s,
+            file_name=in_name,
+            version=__version__,
+        )
         return OptimiseResult(
             success=True,
             kept_original=False,
@@ -614,7 +648,7 @@ def optimise(
             bytes_in=bytes_in,
             bytes_out=bytes_out,
             percent_saved=round(saved, 2),
-            seconds=time.monotonic() - t0,
+            seconds=elapsed_s,
             message=msg,
             verify_ok=True,
             fallback_pages=fallback_pages,
@@ -623,6 +657,10 @@ def optimise(
                 "images": image_stats,
                 "stream_merge": stream_stats,
                 "visual_check": [r.__dict__ for r in visual_details],
+                "pages_checked": pages_checked,
+                "pages_total": pages_total,
+                "ink_partly_checked_pages": pages_ink_partly,
+                "ink_check_failed_pages": pages_ink_failed,
                 "frozen_worker_starts": worker_starts,
                 "visual_helper_starts": visual_helper_starts,
                 "verify_helper_starts": verify_helper_starts,

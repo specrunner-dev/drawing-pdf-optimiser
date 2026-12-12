@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import multiprocessing as mp
 import os
 import queue
-import random
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,10 @@ from .errors import OptimiseCancelled
 MAX_RENDER_PIXELS = 30_000_000
 _RENDER_TIMEOUT_S = 45
 _TEXT_TIMEOUT_S = 45
+# A process-pool page check gets the render timeout plus the text timeout to
+# produce its result; past that the page fails closed (see _run_process_pool).
+_CHECK_PAGE_DEADLINE_S = _RENDER_TIMEOUT_S + _TEXT_TIMEOUT_S
+_CHECK_POLL_S = 0.2
 # A helper that never prints its READY line must not hang the run (or block Cancel).
 _HELPER_READY_TIMEOUT_S = 60.0
 _HELPER_READY_POLL_S = 0.1
@@ -37,14 +42,37 @@ _ACTIVE_FROZEN_WORKER: "_FrozenJobWorker | None" = None
 _ACTIVE_FROZEN_WORKER_POOL: list["_FrozenJobWorker"] | None = None
 _LAST_FROZEN_VISUAL_POOL_PIDS: list[int] = []
 _ACTIVE_VISUAL_POOL: ThreadPoolExecutor | None = None
+_CHECK_POOL: Any | None = None
+_CHECK_POOL_HELPERS = 0
+_CHECK_POOL_TERMINATED = False
+_CHECK_PASS_ACTIVE = False
+_WORKER_PARENT_PID: int | None = None
 _MAX_JOB_FRAME_BYTES = 4096
 _MAX_REPLY_FRAME_BYTES = 256 * 1024
 _MAX_TEXT_ALL_FILE_BYTES = 16 * 1024 * 1024
+# Rects payloads get their own explicit bound, sized for the ink raw cap
+# (_TEXT_INK_MAX_RAW_RECTS, 500,000 rects): at most 128 bytes of JSON per rect
+# (four float reprs plus separators, worst case) is 64,000,000 bytes, under
+# this 64 MiB limit. A page past the raw cap is reported over-cap by the worker
+# as a tiny marker payload instead, so it never serialises past this bound.
+_MAX_RECTS_PAYLOAD_BYTES = 64 * 1024 * 1024
 _PDFIUM_INPROCESS_LOCK = threading.Lock()
 _TLS_FROZEN_WORKER = threading.local()
 _PAGE_SIZE_CACHE_MAX = 8
 _PageSizeCacheKey = tuple[str, int, int]
 _PAGE_SIZE_CACHE: dict[_PageSizeCacheKey, list[tuple[float, float, float]]] = {}
+_LOG = logging.getLogger(__name__)
+
+_CANCEL_TYPE_NAMES = {"CancelledError", "CancelError"}
+
+
+def _is_cancel_error(exc: BaseException) -> bool:
+    """True for OptimiseCancelled and any other cancel-type exception.
+
+    Broad excepts in the check path must re-raise these instead of turning a
+    user cancel into a failed page or a swallowed result.
+    """
+    return isinstance(exc, OptimiseCancelled) or type(exc).__name__ in _CANCEL_TYPE_NAMES
 
 
 def last_frozen_worker_pid() -> int | None:
@@ -91,7 +119,7 @@ def terminate_active_frozen_worker() -> None:
 
 def terminate_active_visual_helpers() -> None:
     """Stop unfrozen parallel visual check threads (GUI shutdown / atexit)."""
-    global _ACTIVE_VISUAL_POOL
+    global _ACTIVE_VISUAL_POOL, _CHECK_POOL_TERMINATED
     pool = _ACTIVE_VISUAL_POOL
     _ACTIVE_VISUAL_POOL = None
     if pool is not None:
@@ -99,6 +127,14 @@ def terminate_active_visual_helpers() -> None:
             pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
+    # Flag first, then kill the pool: a thread polling pool results wakes
+    # within one poll interval, sees the flag and raises OptimiseCancelled
+    # instead of blocking on a result that will never arrive. The flag is
+    # only set while a check pass is active, so an idle terminate (shutdown
+    # with no run in flight) cannot poison the next pass.
+    if _CHECK_POOL is not None or _CHECK_PASS_ACTIVE:
+        _CHECK_POOL_TERMINATED = True
+    _terminate_check_pool()
 
 
 def _page_size_cache_key(pdf_path: str) -> _PageSizeCacheKey:
@@ -158,7 +194,7 @@ def validated_smoke_pdf_out_path(raw: str) -> Path:
 def _validated_job_out(raw: str, *, job: str) -> Path:
     if job == "render":
         suffix = ".npy"
-    elif job == "text_all":
+    elif job in ("text_all", "rects"):
         suffix = ".json"
     else:
         suffix = ".txt"
@@ -269,15 +305,258 @@ class PageVisualResult:
     max_disp_mm: float | None
     reason: str
     skipped_render: bool = False
+    text_ink_lost: bool = False
+    text_ink_partly_checked: bool = False
+    text_ink_check_failed: bool = False
 
 
-def sample_page_numbers(n_pages: int, *, seed: int = 7) -> list[int]:
-    fixed = [p for p in (1, 11, 30, 47, 53, 96) if p <= n_pages]
-    rest = [p for p in range(1, n_pages + 1) if p not in fixed]
-    if n_pages <= 24:
+# Checking is render-bound, so the number of pages checked is capped. Sets up to
+# CHECK_ALL_PAGES_UP_TO pages are checked in full. Bigger sets are sampled up to
+# MAX_CHECKED_PAGES pages (anchors, a spread of text pages, then an even coverage
+# spread over the whole set), so a 449 page set checks 120 pages instead of the
+# old 26. That costs roughly four to five times the old checking time on a set
+# that large, in exchange for not missing damage that only affects a handful of
+# sampled-out pages.
+CHECK_ALL_PAGES_UP_TO = 60
+MAX_CHECKED_PAGES = 120
+_TEXT_PAGE_BUDGET = 54
+_SAMPLE_ANCHORS = (1, 11, 30, 47, 53, 96)
+
+
+def _evenly_spaced(pages: list[int], count: int) -> list[int]:
+    ordered = sorted(set(pages))
+    if count <= 0:
+        return []
+    if count >= len(ordered):
+        return list(ordered)
+    if count == 1:
+        return [ordered[0]]
+    picked = {round(i * (len(ordered) - 1) / (count - 1)) for i in range(count)}
+    return [ordered[i] for i in sorted(picked)]
+
+
+def _coverage_order(pages: list[int]) -> list[int]:
+    """Ends first, then midpoints outward: truncating this order still covers the range."""
+    ordered = sorted(set(pages))
+    if not ordered:
+        return []
+    order: list[int] = []
+    seen: set[int] = set()
+
+    def emit(index: int) -> None:
+        if index not in seen:
+            seen.add(index)
+            order.append(ordered[index])
+
+    emit(0)
+    if len(ordered) > 1:
+        emit(len(ordered) - 1)
+    queue: list[tuple[int, int]] = [(0, len(ordered) - 1)]
+    head = 0
+    while head < len(queue):
+        lo, hi = queue[head]
+        head += 1
+        if hi - lo < 2:
+            continue
+        mid = (lo + hi) // 2
+        emit(mid)
+        queue.append((lo, mid))
+        queue.append((mid, hi))
+    return order
+
+
+def sample_page_numbers(
+    n_pages: int,
+    *,
+    seed: int = 7,
+    text_pages: list[int] | None = None,
+) -> list[int]:
+    """Pages to check visually, including a spread of pages that carry text.
+
+    Text pages come from text_page_numbers, whose scan is budget-bounded, so the
+    text spread is best effort: when the scan finds no text pages the sample is
+    the anchors plus the coverage spread alone. The seed is kept for signature
+    compatibility; selection is deterministic.
+    """
+    if n_pages <= CHECK_ALL_PAGES_UP_TO:
         return list(range(1, n_pages + 1))
-    random.Random(seed).shuffle(rest)
-    return sorted(set(fixed + rest[:20]))
+    chosen: set[int] = {p for p in _SAMPLE_ANCHORS if p <= n_pages}
+    if text_pages:
+        in_range = [p for p in text_pages if 1 <= p <= n_pages]
+        chosen.update(_evenly_spaced(in_range, min(len(in_range), _TEXT_PAGE_BUDGET)))
+    for page in _coverage_order(list(range(1, n_pages + 1))):
+        if len(chosen) >= MAX_CHECKED_PAGES:
+            break
+        chosen.add(page)
+    return sorted(chosen)
+
+
+def _resources_have_font(resources) -> bool:
+    try:
+        fonts = resources.get("/Font") if resources is not None else None
+        return fonts is not None and len(fonts) > 0
+    except Exception:
+        return False
+
+
+# A page scan stops at the first text hit and never examines more than this many
+# XObjects in one resources dictionary, so a page with thousands of XObjects
+# cannot make the scan quadratic in pages times XObjects. The examination budget
+# is split evenly over the pages of the file and each page's share is a hard
+# allowance for that page alone: no shared pool is decremented, so early pages
+# cannot spend the examinations later pages reserved. The share is at most the
+# per-dictionary cap and at most the total divided by the page count, so the
+# whole file stays within _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS examinations by
+# construction (for files with more pages than that total, the share is one
+# examination per page and the wall-time budget below is the binding limit).
+# A scan stopped by a limit has not finished: its result is never cached, so
+# later pages sharing that resources object rescan with their own share. A
+# soft wall-time budget bounds the whole scan on top of that (checked between
+# XObjects, so one slow call can overrun it slightly), enforced inside each
+# page's XObject walk as well as between pages; when it runs out the caller
+# falls back to the default sampling with no text pages at all. Text behind a
+# form XObject past the per-dictionary cap is best effort only.
+_TEXT_FONT_SCAN_MAX_XOBJECTS = 200
+_TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS = 20_000
+_TEXT_PAGE_SCAN_TIME_BUDGET_S = 2.0
+
+
+def _resources_cache_key(resources):
+    """Identity of an indirect resources object within one opened file, or None."""
+    try:
+        objgen = resources.objgen
+    except Exception:
+        return None
+    if objgen and objgen[0]:
+        return (int(objgen[0]), int(objgen[1]))
+    return None
+
+
+def _resources_have_text_font(resources, cache: dict, budget: dict) -> bool:
+    """Font in these resources or in a form XObject under them (capped, cached).
+
+    Only a finished walk is cached. A walk stopped by a limit (the page share,
+    the per-dictionary cap or the wall-time deadline) may have missed a text
+    form it never reached, so caching its False would poison every later page
+    sharing this resources object.
+    """
+    key = _resources_cache_key(resources) if resources is not None else None
+    if key is not None and key in cache:
+        return cache[key]
+    result, completed = _scan_resources_for_font(resources, budget)
+    if key is not None and completed:
+        cache[key] = result
+    return result
+
+
+def _scan_time_expired(budget: dict) -> bool:
+    """True once the scan deadline has passed; stamps the budget so callers stop."""
+    if budget.get("expired"):
+        return True
+    deadline = budget.get("deadline")
+    if deadline is not None and time.monotonic() > deadline:
+        budget["expired"] = True
+        return True
+    return False
+
+
+def _scan_resources_for_font(resources, budget: dict) -> tuple[bool, bool]:
+    """(has_text_font, completed) for one resources dictionary.
+
+    completed is False when a limit stopped the walk before every key was
+    examined and no text form was found: the False result is then provisional
+    and must not be cached. The page share in budget["page_left"] is a hard
+    allowance for this page alone, decremented here and never refilled by
+    other pages.
+    """
+    if _resources_have_font(resources):
+        return True, True
+    try:
+        xobjects = resources.get("/XObject") if resources is not None else None
+    except Exception:
+        xobjects = None
+    if xobjects is None:
+        return False, True
+    examined = 0
+    # Walk keys lazily and fetch each value only when examined: listing every
+    # value up front costs a wrapper per XObject even when the scan stops at 200.
+    try:
+        keys = iter(xobjects)
+    except Exception:
+        return False, True
+    truncated = False
+    for key in keys:
+        # The wall-time budget is enforced inside the walk, not only between
+        # pages: one page with a huge resources dictionary must not run past it
+        # just because the between-pages check has not had a turn yet.
+        if _scan_time_expired(budget):
+            truncated = True
+            break
+        if examined >= _TEXT_FONT_SCAN_MAX_XOBJECTS or budget["page_left"] <= 0:
+            truncated = True
+            break
+        examined += 1
+        budget["page_left"] -= 1
+        try:
+            value = xobjects.get(key)
+            if value.get("/Subtype") == pikepdf.Name.Form and _resources_have_font(
+                value.get("/Resources")
+            ):
+                return True, True
+        except Exception:
+            continue
+    return False, not truncated
+
+
+def _page_has_text(page, cache: dict, budget: dict) -> bool:
+    try:
+        resources = page.Resources
+    except Exception:
+        return False
+    return _resources_have_text_font(resources, cache, budget)
+
+
+def text_page_numbers(
+    pdf_path: str,
+    *,
+    time_budget_s: float = _TEXT_PAGE_SCAN_TIME_BUDGET_S,
+) -> list[int]:
+    """1-based numbers of pages whose resources (or a form XObject) carry a font.
+
+    Identical indirect resources shared by many pages are scanned once, and
+    only a finished walk is cached (see _resources_have_text_font). The cache
+    lives for this one call, keyed by object identity inside the opened file.
+    Each page gets a hard share of the examination budget, reserved for that
+    page alone, so no page can spend another page's share. The whole scan also
+    has a wall-time budget: when it runs out the scan gives up and returns an
+    empty list, so the caller falls back to the default sampling.
+    """
+    out: list[int] = []
+    cache: dict = {}
+    started = time.monotonic()
+    with pikepdf.open(pdf_path) as pdf:
+        n_pages = len(pdf.pages)
+        share = min(
+            _TEXT_FONT_SCAN_MAX_XOBJECTS,
+            max(1, _TEXT_FONT_SCAN_TOTAL_MAX_XOBJECTS // max(1, n_pages)),
+        )
+        budget = {
+            "page_left": share,
+            "deadline": started + time_budget_s,
+            "expired": False,
+        }
+        for i, page in enumerate(pdf.pages):
+            if time.monotonic() - started > time_budget_s:
+                return []
+            budget["page_left"] = share
+            budget["expired"] = False
+            if _page_has_text(page, cache, budget):
+                out.append(i + 1)
+            # A budget that ran out mid-walk discards the partial scan, exactly
+            # like one that runs out between pages.
+            if budget.get("expired") or _scan_time_expired(budget):
+                return []
+    return out
 
 
 def _page_size_pts(pdf_path: str, page_index: int) -> tuple[float, float, float]:
@@ -358,6 +637,55 @@ def _pdf_all_text_inprocess(pdf_path: str) -> list[str]:
             doc.close()
 
 
+def _validate_rects_payload(data) -> dict:
+    if not isinstance(data, dict) or not isinstance(data.get("rects"), list):
+        raise RuntimeError("rects payload malformed")
+    rects: list[list[float]] = []
+    for item in data["rects"]:
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
+            raise RuntimeError("rects payload malformed")
+        values = [float(v) for v in item]
+        if not all(math.isfinite(v) for v in values):
+            raise RuntimeError("rects payload has a non-finite value")
+        rects.append(values)
+    crop = data.get("crop")
+    crop_out = None
+    if isinstance(crop, (list, tuple)) and len(crop) == 4:
+        crop_values = [float(v) for v in crop]
+        if not all(math.isfinite(v) for v in crop_values):
+            raise RuntimeError("rects payload has a non-finite value")
+        crop_out = crop_values
+    rotation = data.get("rotation", 0)
+    if isinstance(rotation, bool) or not isinstance(rotation, (int, float)) or not math.isfinite(float(rotation)):
+        raise RuntimeError("rects payload has a bad rotation")
+    return {
+        "rects": rects,
+        "crop": crop_out,
+        "rotation": int(rotation),
+        "over_cap": bool(data.get("over_cap")),
+    }
+
+
+# Returned when a rects payload arrived but failed validation. The ink check treats
+# it as text ink lost for that one page (the page falls back to the original)
+# instead of letting a bad value break the whole run.
+_INVALID_RECTS_PAYLOAD = {"rects": [], "crop": None, "rotation": 0, "invalid": True}
+
+
+def _validated_or_invalid(data) -> dict:
+    try:
+        return _validate_rects_payload(data)
+    except Exception:
+        return dict(_INVALID_RECTS_PAYLOAD)
+
+
+def _load_rects_payload(path: Path) -> dict:
+    size = path.stat().st_size
+    if size > _MAX_RECTS_PAYLOAD_BYTES:
+        raise RuntimeError("rects payload too large")
+    return _validate_rects_payload(json.loads(path.read_text(encoding="utf-8")))
+
+
 def _execute_isolated_job(
     job: str,
     pdf_path: str,
@@ -368,6 +696,11 @@ def _execute_isolated_job(
     if job == "render":
         arr = _render_grey_inprocess(pdf_path, page_index, dpi or 100)
         np.save(out, arr, allow_pickle=False)
+    elif job == "rects":
+        payload = json.dumps(_page_text_rects_inprocess(pdf_path, page_index), ensure_ascii=True)
+        if len(payload.encode("utf-8")) > _MAX_RECTS_PAYLOAD_BYTES:
+            raise ValueError("rects payload too large")
+        out.write_text(payload, encoding="utf-8")
     elif job == "text":
         text = _page_text_inprocess(pdf_path, page_index)
         out.write_text(text, encoding="utf-8")
@@ -424,7 +757,7 @@ def run_frozen_worker_loop() -> None:
         if job == "quit":
             _write_frame(stdout, _worker_reply_json(status="ok", req_id=req_id))
             break
-        if job not in ("render", "text", "text_all"):
+        if job not in ("render", "text", "text_all", "rects"):
             _write_frame(
                 stdout,
                 _worker_reply_json(status="err", req_id=req_id, msg="unknown job"),
@@ -517,13 +850,56 @@ def _page_text_inprocess(pdf_path: str, page_index: int) -> str:
             doc.close()
 
 
+def _page_text_rects_inprocess(pdf_path: str, page_index: int) -> dict:
+    """Text run boxes of one page in PDF points, with its crop box and rotation.
+
+    Any nonzero rotation is reported and no boxes are collected for a rotated page;
+    the ink check only maps boxes to pixels where PDF coordinates line up with the
+    render of an unrotated page. A page with more rects than the ink raw cap
+    reports over_cap instead of collecting (and serialising) every rect.
+    """
+    with _PDFIUM_INPROCESS_LOCK:
+        doc = pdfium.PdfDocument(pdf_path)
+        try:
+            page = doc[page_index]
+            try:
+                rotation = int(page.get_rotation() or 0)
+            except Exception:
+                rotation = 0
+            try:
+                crop = page.get_cropbox()
+                crop_out = [float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])]
+            except Exception:
+                crop_out = None
+            rects: list[list[float]] = []
+            if rotation == 0:
+                tp = page.get_textpage()
+                try:
+                    total = tp.count_rects()
+                    if total > _TEXT_INK_MAX_RAW_RECTS:
+                        return {
+                            "rects": [],
+                            "crop": crop_out,
+                            "rotation": rotation,
+                            "over_cap": True,
+                        }
+                    for i in range(total):
+                        rect = tp.get_rect(i)
+                        rects.append([float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])])
+                finally:
+                    tp.close()
+            return {"rects": rects, "crop": crop_out, "rotation": rotation}
+        finally:
+            doc.close()
+
+
 def run_frozen_isolated_worker_if_requested() -> None:
     """PyInstaller child: long-lived worker or one-shot job (no multiprocessing.spawn)."""
     if os.environ.get("DPO_ISOLATED_WORKER") == "1":
         run_frozen_worker_loop()
         os._exit(0)
     mode = os.environ.get("DPO_ISOLATED_JOB")
-    if mode not in ("render", "text"):
+    if mode not in ("render", "text", "rects"):
         return
     out: Path | None = None
     meta: Path | None = None
@@ -536,6 +912,9 @@ def run_frozen_isolated_worker_if_requested() -> None:
             dpi = int(os.environ.get("DPO_JOB_DPI", "100"))
             arr = _render_grey_inprocess(pdf_path, page_index, dpi)
             np.save(out, arr)
+        elif mode == "rects":
+            payload = json.dumps(_page_text_rects_inprocess(pdf_path, page_index), ensure_ascii=True)
+            out.write_text(payload, encoding="utf-8")
         else:
             text = _page_text_inprocess(pdf_path, page_index)
             out.write_text(text, encoding="utf-8")
@@ -761,7 +1140,7 @@ class _FrozenJobWorker:
                 self._spawn(self._cancel)
             if job == "render":
                 suffix = ".npy"
-            elif job == "text_all":
+            elif job in ("text_all", "rects"):
                 suffix = ".json"
             else:
                 suffix = ".txt"
@@ -804,6 +1183,8 @@ class _FrozenJobWorker:
                                 pass
                 if job == "render":
                     return np.load(out, allow_pickle=False)
+                if job == "rects":
+                    return _load_rects_payload(out)
                 if job == "text_all":
                     return _load_text_all_payload(out)
                 text = out.read_text(encoding="utf-8")
@@ -895,7 +1276,7 @@ def _run_frozen_reexec_job(
     if not getattr(sys, "frozen", False):
         raise RuntimeError("frozen re-exec requested outside frozen build")
     _LAST_FROZEN_WORKER_PID = None
-    suffix = ".npy" if job == "render" else ".txt"
+    suffix = ".npy" if job == "render" else ".json" if job == "rects" else ".txt"
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
         out = Path(tf.name)
     meta = _job_out_meta_path(out)
@@ -937,6 +1318,8 @@ def _run_frozen_reexec_job(
                         pass
         if job == "render":
             payload = np.load(out, allow_pickle=False)
+        elif job == "rects":
+            payload = _load_rects_payload(out)
         else:
             text = out.read_text(encoding="utf-8")
             if text.startswith("ERR:"):
@@ -979,6 +1362,8 @@ def _render_worker(
     try:
         arr = _render_grey_inprocess(pdf_path, page_index, dpi)
         conn.send(("ok", arr))
+    except OptimiseCancelled:
+        raise
     except Exception as exc:
         conn.send(("err", str(exc)))
     finally:
@@ -989,6 +1374,20 @@ def _text_worker(pdf_path: str, page_index: int, conn) -> None:
     try:
         text = _page_text_inprocess(pdf_path, page_index)
         conn.send(("ok", text))
+    except OptimiseCancelled:
+        raise
+    except Exception as exc:
+        conn.send(("err", str(exc)))
+    finally:
+        conn.close()
+
+
+def _rects_worker(pdf_path: str, page_index: int, conn) -> None:
+    try:
+        payload = _page_text_rects_inprocess(pdf_path, page_index)
+        conn.send(("ok", payload))
+    except OptimiseCancelled:
+        raise
     except Exception as exc:
         conn.send(("err", str(exc)))
     finally:
@@ -1002,7 +1401,11 @@ def render_grey_safe(pdf_path: str, page_index: int, dpi: int) -> np.ndarray | N
     if os.environ.get("DPO_INPROCESS_RENDER") == "1":
         try:
             return _render_grey_inprocess(pdf_path, page_index, dpi)
-        except Exception:
+        except OptimiseCancelled:
+            raise
+        except Exception as exc:
+            if _is_cancel_error(exc):
+                raise
             return None
     try:
         if getattr(sys, "frozen", False):
@@ -1029,7 +1432,9 @@ def render_grey_safe(pdf_path: str, page_index: int, dpi: int) -> np.ndarray | N
         )
     except OptimiseCancelled:
         raise
-    except Exception:
+    except Exception as exc:
+        if _is_cancel_error(exc):
+            raise
         return None
 
 
@@ -1047,7 +1452,11 @@ def pdf_all_texts_safe(pdf_path: str) -> list[str] | None:
     if os.environ.get("DPO_INPROCESS_RENDER") == "1":
         try:
             return _pdf_all_text_inprocess(pdf_path)
-        except Exception:
+        except OptimiseCancelled:
+            raise
+        except Exception as exc:
+            if _is_cancel_error(exc):
+                raise
             return None
     try:
         if getattr(sys, "frozen", False):
@@ -1064,7 +1473,9 @@ def pdf_all_texts_safe(pdf_path: str) -> list[str] | None:
         return _pdf_all_text_inprocess(pdf_path)
     except OptimiseCancelled:
         raise
-    except Exception:
+    except Exception as exc:
+        if _is_cancel_error(exc):
+            raise
         return None
 
 
@@ -1072,7 +1483,11 @@ def page_text_safe(pdf_path: str, page_index: int) -> str | None:
     if os.environ.get("DPO_INPROCESS_RENDER") == "1":
         try:
             return _page_text_inprocess(pdf_path, page_index)
-        except Exception:
+        except OptimiseCancelled:
+            raise
+        except Exception as exc:
+            if _is_cancel_error(exc):
+                raise
             return None
     try:
         if getattr(sys, "frozen", False):
@@ -1099,26 +1514,261 @@ def page_text_safe(pdf_path: str, page_index: int) -> str | None:
         )
     except OptimiseCancelled:
         raise
-    except Exception:
+    except Exception as exc:
+        if _is_cancel_error(exc):
+            raise
         return None
 
 
-def _approx_max_displacement_mm(ref: np.ndarray, cand: np.ndarray, dpi: int) -> float:
+def text_rects_safe(pdf_path: str, page_index: int) -> dict | None:
+    """Text run boxes for one page via the same isolation routes as page text.
+
+    Every failure to deliver usable boxes becomes the invalid sentinel, so
+    only that page fails closed as a failed ink check: a payload that arrives
+    but fails validation, a payload over the size limit, a worker timeout or
+    crash, and a missing result all take that path on every route. Nothing is
+    silently skipped.
+    """
+    if os.environ.get("DPO_INPROCESS_RENDER") == "1":
+        try:
+            raw = _page_text_rects_inprocess(pdf_path, page_index)
+        except OptimiseCancelled:
+            raise
+        except Exception as exc:
+            if _is_cancel_error(exc):
+                raise
+            return dict(_INVALID_RECTS_PAYLOAD)
+        return _validated_or_invalid(raw)
+    try:
+        if getattr(sys, "frozen", False):
+            worker = _active_frozen_worker()
+            if worker is not None:
+                try:
+                    result = worker.run_job(
+                        "rects",
+                        pdf_path,
+                        page_index,
+                        dpi=None,
+                        timeout_s=_TEXT_TIMEOUT_S,
+                    )
+                except OptimiseCancelled:
+                    raise
+                except Exception as exc:
+                    if _is_cancel_error(exc):
+                        raise
+                    return dict(_INVALID_RECTS_PAYLOAD)
+                return _validated_or_invalid(result)
+            try:
+                return _run_frozen_reexec_job(
+                    job="rects",
+                    pdf_path=pdf_path,
+                    page_index=page_index,
+                    dpi=None,
+                    timeout_s=_TEXT_TIMEOUT_S,
+                )
+            except OptimiseCancelled:
+                raise
+            except Exception as exc:
+                if _is_cancel_error(exc):
+                    raise
+                return dict(_INVALID_RECTS_PAYLOAD)
+        payload = _run_spawn_job(
+            _rects_worker,
+            (pdf_path, page_index),
+            timeout_s=_TEXT_TIMEOUT_S,
+        )
+        return _validated_or_invalid(payload)
+    except OptimiseCancelled:
+        raise
+    except Exception as exc:
+        if _is_cancel_error(exc):
+            raise
+        return dict(_INVALID_RECTS_PAYLOAD)
+
+
+# Ink in a text run box means a pixel darker than this grey value. 170 catches black
+# and dark coloured text on a white page (the usual drawing sheet) while ignoring
+# antialiasing fringes above it. Runs with almost no ink in the original are skipped,
+# so faint text that was barely visible to start with cannot fail a page.
+_TEXT_INK_GREY = 170
+_TEXT_INK_MIN_REF_PX = 30
+_TEXT_INK_MIN_LOSS_PX = 15
+_TEXT_INK_MIN_PRESERVED = 0.4
+# Every distinct box is checked: each one is an O(1) integral-image lookup, so
+# sampling would only create gaps a lost label could hide in (on a dense page
+# any single lost label has roughly a 1 - sampled/count chance of being
+# missed). The one bound is a raw entry cap high enough that real sheets never
+# reach it (real dense sheets carry tens of thousands of rects, not hundreds of
+# thousands). Past it the page is partly checked and fails closed, which is
+# safe at that size. There is no area cap: a lookup costs the same whatever the
+# box size, so an area limit could only skip boxes, and it must not be able to
+# fire on normal dense sheets.
+_TEXT_INK_MAX_RAW_RECTS = 500_000
+
+
+def _integral_image(mask: np.ndarray) -> np.ndarray:
+    return np.pad(mask.astype(np.int64), ((1, 0), (1, 0))).cumsum(axis=0).cumsum(axis=1)
+
+
+def _integral_box_sum(integral: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> int:
+    return int(
+        integral[y1, x1] - integral[y0, x1] - integral[y1, x0] + integral[y0, x0]
+    )
+
+
+def _text_ink_check(
+    ref: np.ndarray,
+    cand: np.ndarray,
+    payload: dict | None,
+    dpi: int,
+) -> tuple[bool, bool, bool]:
+    """(ink_lost, partly_checked, check_failed) for one page. See _text_ink_lost.
+
+    Every distinct box is summed, each in O(1) through the integral images; no
+    box is sampled or skipped, whatever the page density. The raw scan stops
+    after _TEXT_INK_MAX_RAW_RECTS entries: a page past that cap is partly
+    checked and fails closed (ink lost), so the caller falls back on that page
+    alone and records the partly-checked flag in the run log summary.
+    partly_checked is True only in that over-cap case. A missing payload
+    (None), a non-dict payload, and an invalid payload (non-finite values,
+    malformed entries) are a failed check instead: also ink lost and fail
+    closed, but reported separately and never counted as partly checked. A
+    worker-reported over_cap marker is the over-cap case without the rects.
+    """
+    if ref.shape != cand.shape:
+        return False, False, False
+    if not isinstance(payload, dict):
+        return True, False, True
+    if payload.get("invalid"):
+        return True, False, True
+    if payload.get("over_cap"):
+        return True, True, False
+    rotation = payload.get("rotation", 0)
+    if not isinstance(rotation, (int, float)) or not math.isfinite(float(rotation)):
+        return True, False, True
+    if int(rotation) != 0:
+        return False, False, False
+    rects = payload.get("rects") or []
+    if not rects:
+        return False, False, False
+    crop = payload.get("crop")
+    if crop and len(crop) == 4:
+        crop_values = [float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])]
+        if not all(math.isfinite(v) for v in crop_values):
+            return True, False, True
+        crop_left, crop_top = crop_values[0], crop_values[3]
+    else:
+        crop_left = 0.0
+        crop_top = ref.shape[0] * 72.0 / dpi
+    scale = dpi / 72.0
+    height, width = ref.shape
+    boxes: list[tuple[int, int, int, int]] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    raw_seen = 0
+    for rect in rects:
+        raw_seen += 1
+        if raw_seen > _TEXT_INK_MAX_RAW_RECTS:
+            # Over the raw cap the page is only partly checked, and it fails
+            # closed rather than risking an unchecked box hiding lost text.
+            return True, True, False
+        if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+            return True, False, True
+        left, bottom, right, top = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+        if not all(math.isfinite(v) for v in (left, bottom, right, top)):
+            return True, False, True
+        x0 = max(0, int((left - crop_left) * scale) - 2)
+        x1 = min(width, int(np.ceil((right - crop_left) * scale)) + 2)
+        y0 = max(0, int((crop_top - top) * scale) - 2)
+        y1 = min(height, int(np.ceil((crop_top - bottom) * scale)) + 2)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        box = (x0, y0, x1, y1)
+        if box in seen:
+            continue
+        seen.add(box)
+        boxes.append(box)
+    if not boxes:
+        return False, False, False
+    ref_ink = ref < _TEXT_INK_GREY
+    preserved_mask = ref_ink & (cand < _TEXT_INK_GREY)
+    ref_integral = _integral_image(ref_ink)
+    preserved_integral = _integral_image(preserved_mask)
+    # Vectorised per-box sums over the integral images: the same int64
+    # arithmetic and the same float comparison as summing each box in a loop,
+    # so the outcome is bit-identical, only faster on dense pages.
+    coords = np.array(boxes, dtype=np.int64)
+    x0s, y0s, x1s, y1s = coords[:, 0], coords[:, 1], coords[:, 2], coords[:, 3]
+    ref_counts = (
+        ref_integral[y1s, x1s] - ref_integral[y0s, x1s]
+        - ref_integral[y1s, x0s] + ref_integral[y0s, x0s]
+    )
+    preserved_counts = (
+        preserved_integral[y1s, x1s] - preserved_integral[y0s, x1s]
+        - preserved_integral[y1s, x0s] + preserved_integral[y0s, x0s]
+    )
+    lost = bool(
+        (
+            (ref_counts >= _TEXT_INK_MIN_REF_PX)
+            & (preserved_counts < _TEXT_INK_MIN_PRESERVED * ref_counts)
+            & ((ref_counts - preserved_counts) >= _TEXT_INK_MIN_LOSS_PX)
+        ).any()
+    )
+    return lost, False, False
+
+
+def _text_ink_lost(
+    ref: np.ndarray,
+    cand: np.ndarray,
+    payload: dict | None,
+    dpi: int,
+) -> bool:
+    """True when a text run that is dark in the original is barely dark in the output.
+
+    Comparing the extracted text cannot catch this case: the text is still in the file,
+    it is only painted in (nearly) the background colour. So each run box from the
+    original is compared in the two renders: of the dark pixels the original has in
+    the box, fewer than 40% still dark in the output (with a real absolute loss)
+    means the text has visually disappeared. Every distinct box is checked; only
+    past the raw cap does the page fail closed instead (see _text_ink_check).
+    """
+    lost, _partly, _failed = _text_ink_check(ref, cand, payload, dpi)
+    return lost
+
+
+def _approx_max_displacement_mm(
+    ref: np.ndarray,
+    cand: np.ndarray,
+    dpi: int,
+    *,
+    limit_mm: float | None = None,
+) -> float:
+    """Largest displacement of sampled dark pixels, searched out to the limit radius.
+
+    The old search radius was 3 px at 100 dpi, so this could never report more than
+    about 0.76 mm and a 2.5 mm limit could never trip. The search now extends to the
+    limit itself (2.5 mm when no limit is given): 0.0 means every sampled dark pixel
+    in the reference has a candidate dark pixel within the limit radius, and the
+    returned radius in mm (just over the limit) means at least one does not. The
+    exact distance beyond the radius is not measured, which is enough to enforce
+    the limit honestly.
+    """
     ri = ref < 128
     cl = cand < 224
     if not ri.any():
         return 0.0
-    max_miss_px = 0
-    radius = max(3, int(dpi / 50))
+    search_mm = limit_mm if limit_mm is not None else 2.5
+    radius = max(3, int(np.ceil(search_mm * dpi / 25.4)))
+    yy, xx = np.ogrid[-radius : radius + 1, -radius : radius + 1]
+    disc = xx * xx + yy * yy <= radius * radius
+    padded = np.pad(cl, radius, mode="constant", constant_values=False)
     coords = np.argwhere(ri)
     step = max(1, len(coords) // 4000)
     for y, x in coords[::step]:
-        y0, y1 = max(0, y - radius), min(ref.shape[0], y + radius + 1)
-        x0, x1 = max(0, x - radius), min(ref.shape[1], x + radius + 1)
-        if cl[y0:y1, x0:x1].any():
+        py, px = int(y) + radius, int(x) + radius
+        if (padded[py - radius : py + radius + 1, px - radius : px + radius + 1] & disc).any():
             continue
-        max_miss_px = max(max_miss_px, radius)
-    return max_miss_px * 25.4 / dpi
+        return radius * 25.4 / dpi
+    return 0.0
 
 
 def _page_text_same(ref_path: str, cand_path: str, page_index: int) -> bool:
@@ -1175,7 +1825,11 @@ def check_page_visual(
                 reason="render failed",
                 skipped_render=True,
             )
-    except Exception:
+    except OptimiseCancelled:
+        raise
+    except Exception as exc:
+        if _is_cancel_error(exc):
+            raise
         return PageVisualResult(
             page=page_number,
             ok=False,
@@ -1188,13 +1842,51 @@ def check_page_visual(
         )
 
     cmp = _compare_grey(ref_g, cand_g, tol=limits.grey_tolerance)
-    disp_mm = _approx_max_displacement_mm(ref_g, cand_g, limits.verify_dpi)
+    disp_mm = _approx_max_displacement_mm(
+        ref_g,
+        cand_g,
+        limits.verify_dpi,
+        limit_mm=limits.max_dark_displacement_mm,
+    )
+    shape_mismatch = bool(cmp.get("shape_mismatch"))
+    pixel_failed = (
+        not shape_mismatch
+        and cmp["px_not_explained_by_1px_shift"] > limits.max_px_not_explained_1px
+    )
+    disp_failed = (
+        limits.max_dark_displacement_mm is not None
+        and disp_mm > limits.max_dark_displacement_mm
+    )
+    ink_lost = False
+    ink_partly_checked = False
+    ink_check_failed = False
+    # Short-circuit: when the page has already failed on text, pixel count or
+    # displacement it falls back anyway, and those reasons outrank ink loss in
+    # the result below, so the expensive rects fetch and ink sums cannot change
+    # the outcome. Skip them; pass/fail and reason are identical.
+    if not shape_mismatch and text_same and not pixel_failed and not disp_failed:
+        try:
+            ink_lost, ink_partly_checked, ink_check_failed = _text_ink_check(
+                ref_g, cand_g, text_rects_safe(ref_path, idx), limits.verify_dpi
+            )
+        except OptimiseCancelled:
+            raise
+        except Exception as exc:
+            if _is_cancel_error(exc):
+                raise
+            # A bad rect value fails only this page closed (it falls back to the
+            # original page); it must not stop the whole run. A raised check is
+            # a failed check, reported separately: it is not counted as partly
+            # checked, which is reserved for the over-cap case.
+            ink_lost = True
+            ink_partly_checked = False
+            ink_check_failed = True
 
     ok = text_same
     reason = ""
     if not text_same:
         reason = "text differs"
-    elif cmp.get("shape_mismatch"):
+    elif shape_mismatch:
         ok = False
         reason = "render size mismatch"
     elif cmp["px_not_explained_by_1px_shift"] > limits.max_px_not_explained_1px:
@@ -1206,6 +1898,9 @@ def check_page_visual(
     ):
         ok = False
         reason = f"linework displacement {disp_mm:.2f} mm"
+    elif ink_lost:
+        ok = False
+        reason = "text ink lost"
 
     return PageVisualResult(
         page=page_number,
@@ -1216,6 +1911,9 @@ def check_page_visual(
         max_disp_mm=round(disp_mm, 4),
         reason=reason,
         skipped_render=False,
+        text_ink_lost=ink_lost,
+        text_ink_partly_checked=ink_partly_checked,
+        text_ink_check_failed=ink_check_failed,
     )
 
 
@@ -1248,6 +1946,167 @@ def resolve_visual_helpers_for_find_failing() -> int:
     return helpers
 
 
+def _init_check_worker() -> None:
+    # Each pool worker is its own process, so the in-process PDFium route runs
+    # there without contending for the parent process lock.
+    global _WORKER_PARENT_PID
+    os.environ["DPO_INPROCESS_RENDER"] = "1"
+    # Record the real parent at worker start. Comparing against this (rather
+    # than against init) keeps workers alive when the app itself runs as
+    # PID 1, for example in a container.
+    _WORKER_PARENT_PID = os.getppid()
+    if sys.platform.startswith("linux"):
+        # Do not outlive a killed parent: ask the kernel to SIGTERM this
+        # worker when the parent thread that created it dies. Pool workers
+        # are daemon processes too, which covers a normal parent exit; this
+        # covers SIGKILL of the parent, where daemon cleanup never runs.
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            libc.prctl(1, 15)  # PR_SET_PDEATHSIG, SIGTERM
+        except Exception:
+            pass
+
+
+def _check_page_worker(task) -> dict:
+    """Run one page check in a pool worker; return plain primitives only.
+
+    The parent builds the PageVisualResult, so no dataclass instances cross
+    the process boundary.
+    """
+    if _WORKER_PARENT_PID is not None and os.getppid() != _WORKER_PARENT_PID:
+        os._exit(1)
+    ref_path, cand_path, page_number, limits, compare_sample_text = task
+    result = check_page_visual(
+        ref_path,
+        cand_path,
+        page_number,
+        limits,
+        compare_sample_text=compare_sample_text,
+    )
+    return {
+        "page": result.page,
+        "ok": result.ok,
+        "text_same": result.text_same,
+        "px_not_explained": result.px_not_explained,
+        "max_px_diff": result.max_px_diff,
+        "max_disp_mm": result.max_disp_mm,
+        "reason": result.reason,
+        "skipped_render": result.skipped_render,
+        "text_ink_lost": result.text_ink_lost,
+        "text_ink_partly_checked": result.text_ink_partly_checked,
+        "text_ink_check_failed": result.text_ink_check_failed,
+    }
+
+
+# The task function submitted to pool workers. Tests may substitute a
+# simulating worker by monkeypatching this name in the parent.
+_CHECK_PAGE_WORKER = _check_page_worker
+
+
+def _pool_worker_crashed(worker_pids: list[int]) -> bool:
+    """True when any original pool worker pid no longer exists (POSIX only)."""
+    if sys.platform.startswith("win"):
+        return False
+    for pid in worker_pids:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def _pool_worker_processes(pool) -> list:
+    """Worker process objects of a multiprocessing Pool (empty if unknown)."""
+    procs = getattr(pool, "_pool", None)
+    if procs is None:
+        procs = getattr(pool, "_processes", None)
+    if not isinstance(procs, list):
+        return []
+    return list(procs)
+
+
+def _terminate_check_pool(pool=None) -> None:
+    """Terminate a check pool (the given one, else the active pool), bounded.
+
+    Termination must never block the caller: a worker stuck in native PDFium
+    code may not act on SIGTERM (signal handlers run between bytecodes), and
+    Pool.join() has no timeout. Poll worker liveness for a short window,
+    SIGKILL any survivors, poll again briefly, then stop waiting regardless
+    and let the caller continue (deadline paths rerun pages on threads).
+    """
+    global _CHECK_POOL, _CHECK_POOL_HELPERS
+    if pool is None:
+        pool = _CHECK_POOL
+    if _CHECK_POOL is pool:
+        _CHECK_POOL = None
+        _CHECK_POOL_HELPERS = 0
+    if pool is None:
+        return
+    # Pool.terminate() itself can block (its finalizer drains the task queue
+    # in competition with live workers), so run it, and the final join, on
+    # daemon threads with timeouts and never wait unboundedly.
+    _run_bounded_quietly(pool.terminate, timeout_s=5.0)
+
+    def _alive_workers() -> list:
+        procs = _pool_worker_processes(pool)
+        alive = []
+        for proc in procs:
+            try:
+                if proc.is_alive():
+                    alive.append(proc)
+            except Exception:
+                pass
+        return alive
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and _alive_workers():
+        time.sleep(0.05)
+    for proc in _alive_workers():
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and _alive_workers():
+        time.sleep(0.05)
+
+    _run_bounded_quietly(pool.join, timeout_s=5.0)
+
+
+def _run_bounded_quietly(fn, *, timeout_s: float) -> None:
+    """Run fn() on a daemon thread, waiting at most timeout_s, ignoring errors."""
+
+    def _run() -> None:
+        try:
+            fn()
+        except Exception:
+            pass
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout_s)
+
+
+def _new_check_pool(helpers: int):
+    """A fresh process pool for one check pass, sized to helpers.
+
+    Spawn on every platform: no fork from this multi-threaded process (which
+    can deadlock on locks held by other threads), and each pool's workers
+    exec fresh with the current environment. Per-pass pools let cancel
+    terminate workers promptly and keep no stale worker state between passes.
+    """
+    ctx = mp.get_context("spawn")
+    return ctx.Pool(
+        processes=helpers,
+        initializer=_init_check_worker,
+        maxtasksperchild=100,
+    )
+
+
 def find_failing_pages(
     ref_path: str,
     cand_path: str,
@@ -1261,7 +2120,17 @@ def find_failing_pages(
     from .errors import OptimiseCancelled
 
     n = len(_ensure_page_sizes(cand_path))
-    page_list = pages if pages is not None else sample_page_numbers(n)
+    if pages is not None:
+        page_list = pages
+    elif n <= CHECK_ALL_PAGES_UP_TO:
+        # Every page is checked anyway, so scanning for text pages would be wasted work.
+        page_list = sample_page_numbers(n)
+    else:
+        try:
+            text_pages = text_page_numbers(ref_path)
+        except Exception:
+            text_pages = None
+        page_list = sample_page_numbers(n, text_pages=text_pages)
     n_check = len(page_list)
     results: list[PageVisualResult] = []
     helpers = resolve_visual_helpers_for_find_failing()
@@ -1318,34 +2187,201 @@ def find_failing_pages(
                 )
             results.append(_check_page(p, workers))
 
-    def _run_parallel(workers: list[_FrozenJobWorker] | None) -> None:
+    def _run_process_pool() -> bool:
+        """Check pages in a process pool, polling per-page results.
+
+        Each page has a deadline (render timeout plus text timeout). A worker
+        that crashes or hangs never delivers its page result, so the deadline
+        is what bounds the wait: past it the pool is terminated, that page is
+        marked failed (fail closed, it falls back to the original), and the
+        remaining pages are rerun on the thread path. Cancel and the
+        terminated flag are checked every poll interval, so a cancel stops
+        promptly even while a worker is hung. False means the pool itself is
+        unusable and the caller falls back to the thread path for all pages.
+        """
+        global _CHECK_POOL, _CHECK_POOL_HELPERS, _CHECK_POOL_TERMINATED, _CHECK_PASS_ACTIVE
+        nonlocal completed
+        if _CHECK_POOL_TERMINATED:
+            # A terminate that arrived just before this pass must not be
+            # cleared by the pass starting: consume it and stop.
+            _CHECK_POOL_TERMINATED = False
+            raise OptimiseCancelled()
+        _CHECK_PASS_ACTIVE = True
+        if cancel and cancel():
+            _CHECK_PASS_ACTIVE = False
+            raise OptimiseCancelled()
+        if not page_list:
+            _CHECK_PASS_ACTIVE = False
+            return True
+        try:
+            pool = _new_check_pool(helpers)
+        except Exception:
+            _CHECK_PASS_ACTIVE = False
+            return False
+        _CHECK_POOL = pool
+        _CHECK_POOL_HELPERS = helpers
+        worker_pids = [
+            w.pid for w in _pool_worker_processes(pool) if getattr(w, "pid", None)
+        ]
+        before = len(results)
+        saved_completed = completed
+        pending: dict = {}
+        done_pages: set[int] = set()
+        to_submit = list(page_list)
+        try:
+            # Windowed submission: at most `helpers` pages in flight, so each
+            # page deadline runs from when a worker picks the page up, not from
+            # when it queued behind other pages.
+            while to_submit and len(pending) < helpers:
+                p = to_submit.pop(0)
+                task = (ref_path, cand_path, p, limits, compare_sample_text)
+                pending[pool.apply_async(_CHECK_PAGE_WORKER, (task,))] = (
+                    p,
+                    time.monotonic() + _CHECK_PAGE_DEADLINE_S,
+                )
+            while pending:
+                if _CHECK_POOL_TERMINATED or (cancel and cancel()):
+                    _terminate_check_pool(pool)
+                    raise OptimiseCancelled()
+                progressed = False
+                for async_result in list(pending):
+                    if not async_result.ready():
+                        continue
+                    page_number, _deadline = pending.pop(async_result)
+                    data = async_result.get()
+                    results.append(
+                        PageVisualResult(
+                            page=int(data["page"]),
+                            ok=bool(data["ok"]),
+                            text_same=bool(data["text_same"]),
+                            px_not_explained=int(data["px_not_explained"]),
+                            max_px_diff=int(data["max_px_diff"]),
+                            max_disp_mm=data["max_disp_mm"],
+                            reason=str(data["reason"]),
+                            skipped_render=bool(data["skipped_render"]),
+                            text_ink_lost=bool(data["text_ink_lost"]),
+                            text_ink_partly_checked=bool(
+                                data["text_ink_partly_checked"]
+                            ),
+                            text_ink_check_failed=bool(data["text_ink_check_failed"]),
+                        )
+                    )
+                    done_pages.add(page_number)
+                    _bump_progress()
+                    progressed = True
+                    while to_submit and len(pending) < helpers:
+                        p = to_submit.pop(0)
+                        task = (ref_path, cand_path, p, limits, compare_sample_text)
+                        pending[pool.apply_async(_CHECK_PAGE_WORKER, (task,))] = (
+                            p,
+                            time.monotonic() + _CHECK_PAGE_DEADLINE_S,
+                        )
+                if not pending:
+                    break
+                now = time.monotonic()
+                timed_out = [
+                    page_number
+                    for page_number, deadline in pending.values()
+                    if now > deadline
+                ]
+                if timed_out:
+                    reason = (
+                        "check worker crashed"
+                        if _pool_worker_crashed(worker_pids)
+                        else "page check timed out"
+                    )
+                    _terminate_check_pool(pool)
+                    for page_number in timed_out:
+                        results.append(
+                            PageVisualResult(
+                                page=page_number,
+                                ok=False,
+                                text_same=False,
+                                px_not_explained=0,
+                                max_px_diff=0,
+                                max_disp_mm=None,
+                                reason=reason,
+                                skipped_render=False,
+                            )
+                        )
+                        done_pages.add(page_number)
+                        _bump_progress()
+                    remaining = [p for p in page_list if p not in done_pages]
+                    if remaining:
+                        _run_parallel(None, remaining)
+                    results.sort(key=lambda r: r.page)
+                    return True
+                if not progressed:
+                    time.sleep(_CHECK_POLL_S)
+
+            def _close_and_join() -> None:
+                pool.close()
+                pool.join()
+
+            _run_bounded_quietly(_close_and_join, timeout_s=10.0)
+        except OptimiseCancelled:
+            _terminate_check_pool(pool)
+            raise
+        except Exception as exc:
+            if _CHECK_POOL_TERMINATED or (cancel and cancel()):
+                _terminate_check_pool(pool)
+                raise OptimiseCancelled()
+            if _is_cancel_error(exc):
+                _terminate_check_pool(pool)
+                raise OptimiseCancelled() from exc
+            del results[before:]
+            completed = saved_completed
+            _terminate_check_pool(pool)
+            return False
+        finally:
+            if _CHECK_POOL is pool:
+                _CHECK_POOL = None
+                _CHECK_POOL_HELPERS = 0
+            _CHECK_PASS_ACTIVE = False
+            _CHECK_POOL_TERMINATED = False
+        results.sort(key=lambda r: r.page)
+        return True
+
+    def _run_parallel(
+        workers: list[_FrozenJobWorker] | None,
+        pages: list[int] | None = None,
+    ) -> None:
         from concurrent.futures import as_completed
 
         global _ACTIVE_VISUAL_POOL
+        if pages is None:
+            pages = page_list
         pending: dict = {}
-        with ThreadPoolExecutor(max_workers=helpers) as pool:
-            _ACTIVE_VISUAL_POOL = pool
-            try:
-                for p in page_list:
-                    if cancel and cancel():
-                        raise OptimiseCancelled()
-                    fut = pool.submit(_check_page, p, workers)
-                    pending[fut] = p
-                for fut in as_completed(pending):
-                    if cancel and cancel():
-                        raise OptimiseCancelled()
-                    results.append(fut.result())
-                    _bump_progress()
-            finally:
-                if _ACTIVE_VISUAL_POOL is pool:
-                    _ACTIVE_VISUAL_POOL = None
+        pool = ThreadPoolExecutor(max_workers=helpers)
+        _ACTIVE_VISUAL_POOL = pool
+        finished = False
+        try:
+            for p in pages:
+                if cancel and cancel():
+                    raise OptimiseCancelled()
+                fut = pool.submit(_check_page, p, workers)
+                pending[fut] = p
+            for fut in as_completed(pending):
+                if cancel and cancel():
+                    raise OptimiseCancelled()
+                results.append(fut.result())
+                _bump_progress()
+            finished = True
+        finally:
+            if _ACTIVE_VISUAL_POOL is pool:
+                _ACTIVE_VISUAL_POOL = None
+            # On cancel or error, do not wait for in-flight pages: cancel the
+            # queued futures and let running ones be abandoned (frozen workers
+            # are force-closed by their pool context right after this).
+            pool.shutdown(wait=finished, cancel_futures=not finished)
         results.sort(key=lambda r: r.page)
 
     if use_parallel and frozen:
         with frozen_visual_workers_pool(helpers, cancel=cancel) as workers:
             _run_parallel(workers)
     elif use_parallel:
-        _run_parallel(None)
+        if not _run_process_pool():
+            _run_parallel(None)
     elif frozen:
         with frozen_visual_worker_session(cancel=cancel):
             _run_serial(None)
@@ -1356,6 +2392,14 @@ def find_failing_pages(
 
 
 def limits_for_preset(preset: str) -> VisualLimits:
+    # Pixel budgets are far tighter than the old 12,000 / 20,000. A damaged page from
+    # the Separation colour bug differed by 3,389 pixels, well under the old Best
+    # budget, so the old limits could not catch it. The tighter budgets still leave
+    # room for the image recompression Balanced and Smallest Size do on typical
+    # drawing pages (mostly linework), and when a page goes over, that page alone
+    # falls back to the original, which is the safe direction. The text ink check
+    # in check_page_visual catches text painted in the background colour even when
+    # the total pixel count stays under these budgets.
     if preset == "good":
         return VisualLimits(
             max_px_not_explained_1px=500,
@@ -1364,12 +2408,12 @@ def limits_for_preset(preset: str) -> VisualLimits:
         )
     if preset == "better":
         return VisualLimits(
-            max_px_not_explained_1px=12_000,
+            max_px_not_explained_1px=4_000,
             max_dark_displacement_mm=2.5,
             verify_dpi=100,
         )
     return VisualLimits(
-        max_px_not_explained_1px=20_000,
+        max_px_not_explained_1px=8_000,
         max_dark_displacement_mm=2.5,
         verify_dpi=100,
     )

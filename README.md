@@ -18,7 +18,7 @@ In the desktop app the result is saved as `name-optimised.pdf` in your save fold
 
 If a PDF needs a password to open, the app skips it and leaves the file unchanged. If a PDF is encrypted but does not need a password to open, the desktop app asks whether to continue for that file. The command line skips those files. If you skip, the original is not changed. If you continue, a new optimised file is written and the original is not changed. The new file keeps the same permission settings and is saved with AES-256 encryption.
 
-When checks are on, for sets of 24 pages or fewer, every page is checked against the original. For larger sets, a sample of pages is checked.
+When checks are on, for sets of 60 pages or fewer, every page is checked against the original. For larger sets, up to 120 pages are checked: a spread across the whole set that includes pages with text where a bounded scan finds them. Checking takes longer on big sets because each checked page is rendered and compared. How much longer depends on the set, the page size and how dense the linework is, so no single timing figure is typical. Each checked page also compares the ink of every one of its text runs: if text that is dark in the original has all but disappeared in the new file, even while the total pixel difference stays small, that page is left as the original. Only a page whose text runs go past the ink check's scan limit is recorded in the log as only partly ink-checked, and that page is also left as the original.
 
 In prototype testing on 5 and 6 November 2026, a 96-sheet ArchiCAD set of about 33.1 MB came out about 38% smaller with High Quality, 48% smaller with Balanced and 50% smaller with Smallest Size. A second drawing set came out 23.8% smaller at the Smallest Size preset. These figures are prototype results from those test sets on those dates. They are not typical or guaranteed results, and your results will vary.
 
@@ -35,6 +35,8 @@ A progress bar shows the current step, including progress while linework is comp
 **Skip checks (faster)** is off by default. Checks compare the optimised file with the original and look for problems. If you switch them off, the file is saved without them, so look over the optimised PDF before you use it. The app reminds you in the result.
 
 The app keeps a running total of the measured size reduction from each completed run (the original file size minus the new file size), shown in MB, then in GB once the total passes 1,000 MB, with a **Reset** button. Running the same file again adds that run's reduction again. The total and your save folder are stored in a small settings file on your computer. Nothing is sent anywhere.
+
+Each run also appends to a small local log file on your computer, at `%LOCALAPPDATA%\Drawing PDF Optimiser\Logs\drawing-pdf-optimiser.log` on Windows. A successful run adds one summary line with the date and time, the app version, the preset, whether checks were on, how many pages were checked out of the total, the file sizes before and after, how long the run took, and the file name only (never its folder). A failed run adds the step that stopped, the preset and version, and the full error details, and the message shown to you points at the log so you can find it. The log is kept to a small size on your computer, your user folder and any network folders are replaced with tokens in what is written, and nothing is sent anywhere.
 
 ## Quick start (developers)
 

@@ -21,6 +21,12 @@ import pikepdf, deflate
 PATH_CON = {'m', 'l', 'c', 'v', 'y', 're', 'h'}
 SETTERS = {'RG': 'SC', 'G': 'SC', 'K': 'SC', 'rg': 'FC', 'g': 'FC', 'k': 'FC',
            'w': 'w', 'J': 'J', 'j': 'j', 'M': 'M', 'd': 'd'}
+# Colour operators that elide() does not model. They change the fill ('FC') or stroke ('SC')
+# colour behind the tracker's back, so the tracked value must be forgotten when one is seen.
+OPAQUE_COLOUR = {'cs': 'FC', 'sc': 'FC', 'scn': 'FC', 'CS': 'SC', 'SC': 'SC', 'SCN': 'SC'}
+# An ExtGState can also set line width, cap, join, miter limit and dash behind the tracker's
+# back (the LW, LC, LJ, ML and D entries), so gs forgets those keys too. It cannot set colour.
+OPAQUE_GS_KEYS = ('w', 'J', 'j', 'M', 'd')
 SAFE_IN_FLAT = PATH_CON | set(SETTERS) | {'S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*', 'n'}
 
 GRID = None  # Decimal grid step for path coordinates (overrides --round), eg 0.02 (mm on paper here)
@@ -230,6 +236,19 @@ def elide(instrs, state):
             if dstack: des = dstack.pop(); emi = estack.pop()
             i += 1; continue
         if op in setters: des[setters[op]] = line; i += 1; continue
+        if op in OPAQUE_COLOUR:
+            key = OPAQUE_COLOUR[op]
+            des.pop(key, None)
+            flush(); res.append(line)
+            emi.pop(key, None)
+            i += 1; continue
+        if op == 'gs':
+            # Flush first: a setter seen just before gs (a common ArchiCAD pattern) is
+            # still in effect when gs applies, so it must be emitted before the gs line.
+            # Only then forget the keys, so a later repeat is emitted again.
+            flush(); res.append(line)
+            for key in OPAQUE_GS_KEYS: des.pop(key, None); emi.pop(key, None)
+            i += 1; continue
         if op in PATH_CON: pend.append(line)
         else: flush(); res.append(line)
         i += 1

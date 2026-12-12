@@ -1,10 +1,13 @@
-"""A small local log of runs that failed, so a failure can be traced.
+"""A small local log of finished runs, so a run can be traced after the fact.
 
-The log stays on this computer. Nothing is sent anywhere.
+Each successful run adds one summary line. A failed run adds the step that
+stopped, the preset and version, and the full traceback. The log stays on this
+computer. Nothing is sent anywhere.
 """
 from __future__ import annotations
 
 import errno
+import math
 import os
 import platform
 import re
@@ -219,6 +222,20 @@ def _trim(path: Path) -> None:
         os.close(fd)
 
 
+_FILE_NAME_MAX_CHARS = 200
+_FILE_NAME_BAD_CHARS = ("\x85", "\u2028", "\u2029")
+
+
+def _safe_file_name(file_name: str | None) -> str:
+    """File name only, safe for one log line: no folder, no control or line-break
+    characters (they become '?'), capped at 200 characters."""
+    raw = Path(file_name).name if file_name else "?"
+    cleaned = "".join(
+        "?" if ord(ch) < 32 or ch in _FILE_NAME_BAD_CHARS else ch for ch in raw
+    )
+    return cleaned[:_FILE_NAME_MAX_CHARS] or "?"
+
+
 def log_failure(
     step: str,
     exc: BaseException,
@@ -246,7 +263,7 @@ def log_failure(
                 [
                     f"=== {stamp}",
                     f"step: {step}",
-                    f"file: {file_name or '?'} ({file_bytes if file_bytes is not None else '?'} bytes)",
+                    f"file: {_safe_file_name(file_name)} ({file_bytes if file_bytes is not None else '?'} bytes)",
                     f"preset: {preset or '?'}",
                     f"app version: {version or '?'}",
                     f"frozen: {bool(getattr(sys, 'frozen', False))}",
@@ -259,18 +276,7 @@ def log_failure(
                 ]
         )
         body = redact_user_paths(redact_exception_paths(joined, exc))
-        fd = _open_log_fd(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-        try:
-            with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as fh:
-                fd = -1
-                fh.write(body)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        try:
-            _trim(path)
-        except Exception:
-            pass
+        _append_log_text(body, path)
     except Exception:
         return None
     try:
@@ -278,3 +284,94 @@ def log_failure(
     except Exception:
         pass
     return path
+
+
+def _append_log_text(body: str, path: Path) -> None:
+    """Append already-redacted text to the log and trim it to the size cap."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = _open_log_fd(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+    try:
+        with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as fh:
+            fd = -1
+            fh.write(body)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        _trim(path)
+    except Exception:
+        pass
+
+
+_COUNT_MAX = 999_999_999
+
+
+def _count_token(value) -> str:
+    """A bounded count for the summary line, or '?' when it cannot be read as one.
+
+    A bad count must not drop the whole success line, so this never raises.
+    Counts outside 0 to _COUNT_MAX (negative, huge, NaN, inf, unreadable) are
+    written as '?' so one bad value cannot produce an unbounded log line.
+    """
+    try:
+        count = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return "?"
+    if count < 0 or count > _COUNT_MAX:
+        return "?"
+    return str(count)
+
+
+def _elapsed_token(elapsed_s) -> str:
+    """Elapsed seconds for the summary line, or '?' when not a bounded finite value."""
+    if elapsed_s is None:
+        return "?"
+    try:
+        elapsed = float(elapsed_s)
+    except (TypeError, ValueError, OverflowError):
+        return "?"
+    if not math.isfinite(elapsed) or abs(elapsed) > _COUNT_MAX:
+        return "?"
+    return f"{elapsed:.1f}"
+
+
+def log_success(
+    *,
+    preset: str | None = None,
+    checks_on: bool = False,
+    pages_checked: int = 0,
+    pages_total: int = 0,
+    pages_ink_partly_checked: int = 0,
+    pages_ink_check_failed: int = 0,
+    bytes_in: int | None = None,
+    bytes_out: int | None = None,
+    elapsed_s: float | None = None,
+    file_name: str | None = None,
+    version: str | None = None,
+) -> Path | None:
+    """Append one summary line for a successful run. Never raises.
+
+    Only the file name is recorded, never its folder, so the line carries no
+    user paths. The same size cap and redaction as failure entries apply.
+    """
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S %z")
+        name = _safe_file_name(file_name)
+        elapsed = _elapsed_token(elapsed_s)
+        line = (
+            f"=== {stamp} success"
+            f" version={version or '?'}"
+            f" preset={preset or '?'}"
+            f" checks={'on' if checks_on else 'off'}"
+            f" pages_checked={_count_token(pages_checked)}/{_count_token(pages_total)}"
+            f" ink_partly_checked_pages={_count_token(pages_ink_partly_checked)}"
+            f" ink_check_failed_pages={_count_token(pages_ink_check_failed)}"
+            f" size_in={bytes_in if bytes_in is not None else '?'}"
+            f" size_out={bytes_out if bytes_out is not None else '?'}"
+            f" elapsed_s={elapsed}"
+            f" file={name}\n"
+        )
+        _append_log_text(redact_user_paths(line), log_path())
+        return log_path()
+    except Exception:
+        return None

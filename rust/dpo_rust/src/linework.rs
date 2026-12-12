@@ -144,6 +144,7 @@ impl<'a> OMap<'a> {
     #[inline] fn set(&mut self, k: u8, val: &'a str) {
         if let Some(x) = self.v.iter_mut().find(|x| x.0 == k) { x.1 = val; } else { self.v.push((k, val)); }
     }
+    #[inline] fn remove(&mut self, k: u8) { self.v.retain(|x| x.0 != k); }
 }
 pub(crate) struct ElideState<'a> { des: OMap<'a>, dstack: Vec<OMap<'a>> }
 
@@ -205,6 +206,20 @@ pub(crate) fn elide<'a>(lines: &'a [PyBackedStr], ops: &[u8], st: ElideState<'a>
         }
         let sk = skey(op);
         if sk != 255 { des.set(sk, line); i += 1; continue; }
+        if op == O_COLF || op == O_COLS {
+            let key: u8 = if op == O_COLF { 1 } else { 0 };
+            des.remove(key);
+            flush(&des, &mut emi, &mut pend, res);
+            res.push(line);
+            emi.remove(key);
+            i += 1; continue;
+        }
+        if op == O_GS {
+            flush(&des, &mut emi, &mut pend, res);
+            res.push(line);
+            for key in [2u8, 3, 4, 5, 6] { des.remove(key); emi.remove(key); }
+            i += 1; continue;
+        }
         if is_path(op) { pend.push(line); } else { flush(&des, &mut emi, &mut pend, res); res.push(line); }
         i += 1;
     }

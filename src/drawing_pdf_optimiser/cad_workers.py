@@ -129,11 +129,15 @@ _VISUAL_HELPER_HEADROOM_MB = 200
 _VISUAL_MB_PER_HELPER = 350
 
 
-def choose_visual_helpers(*, max_helpers: int = 4) -> int:
-    """Parallel PDFium helpers for visual check pages; 0 or 1 means sequential."""
+def choose_visual_helpers(*, max_helpers: int = 8) -> int:
+    """Parallel PDFium helpers for visual check pages; 0 or 1 means sequential.
+
+    Sized to the CPU count minus one, capped at max_helpers, and still bounded
+    by the memory budget below: each helper is a worker process with its own
+    renders in flight.
+    """
     cpus = os.cpu_count() or 1
-    reserve = 2 if cpus > 2 else 1
-    by_cpu = max(1, min(max_helpers, cpus - reserve))
+    by_cpu = max(1, min(max_helpers, cpus - 1))
     avail = available_memory_mb()
     if avail is None:
         by_mem = _UNKNOWN_MEMORY_DEFAULT_WORKERS
