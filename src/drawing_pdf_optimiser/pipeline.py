@@ -632,6 +632,7 @@ def optimise(
             pages_checked=pages_checked,
             pages_total=pages_total,
             pages_ink_partly_checked=pages_ink_partly,
+            pages_ink_check_failed=pages_ink_failed,
             bytes_in=bytes_in,
             bytes_out=bytes_out,
             elapsed_s=elapsed_s,

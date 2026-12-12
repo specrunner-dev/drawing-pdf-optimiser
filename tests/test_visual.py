@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -323,6 +324,7 @@ def test_dense_text_page_over_5000_rects_does_not_fall_back(tmp_path):
     assert r.ok
     assert not r.text_ink_lost
     assert not r.text_ink_partly_checked
+    assert not r.text_ink_check_failed
 
 
 def test_very_dense_text_page_over_15000_rects_still_passes(tmp_path):
@@ -337,6 +339,7 @@ def test_very_dense_text_page_over_15000_rects_still_passes(tmp_path):
     assert r.ok
     assert not r.text_ink_lost
     assert not r.text_ink_partly_checked
+    assert not r.text_ink_check_failed
 
 
 def test_dense_text_page_about_60000_rects_passes_fully_checked(tmp_path):
@@ -351,6 +354,7 @@ def test_dense_text_page_about_60000_rects_passes_fully_checked(tmp_path):
     assert r.ok
     assert not r.text_ink_lost
     assert not r.text_ink_partly_checked
+    assert not r.text_ink_check_failed
 
 
 def _room_label_pdf(path, *, hide: bool) -> None:
@@ -653,6 +657,138 @@ def test_ink_check_exception_is_failed_not_partly_checked(tmp_path, monkeypatch)
     assert r.text_ink_check_failed
     assert not r.text_ink_partly_checked
     assert r.reason == "text ink lost"
+
+
+def test_missing_or_nondict_rects_payload_is_a_failed_check():
+    # No payload at all must fail closed as a failed check, never pass as
+    # "not lost": a missing rects result is how an oversize payload, a worker
+    # timeout or a worker crash used to slip through silently.
+    ref = np.full((50, 50), 255, dtype=np.uint8)
+    assert _text_ink_check(ref, ref, None, 72) == (True, False, True)
+    assert _text_ink_check(ref, ref, "text", 72) == (True, False, True)
+    assert _text_ink_lost(ref, ref, None, 72) is True
+    over_cap = {"rects": [], "crop": [0, 0, 50, 50], "rotation": 0, "over_cap": True}
+    assert _text_ink_check(ref, ref, over_cap, 72) == (True, True, False)
+    # The payload bound is explicit and fits the raw cap at 128 bytes per rect.
+    assert vv._MAX_RECTS_PAYLOAD_BYTES >= vv._TEXT_INK_MAX_RAW_RECTS * 128
+
+
+def test_rects_payload_over_limit_is_rejected(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setattr(vv, "_MAX_RECTS_PAYLOAD_BYTES", 64)
+    payload_path = tmp_path / "rects.json"
+    payload_path.write_text(
+        json.dumps({"rects": [[0, 0, 1, 1]] * 100, "crop": None, "rotation": 0}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError):
+        vv._load_rects_payload(payload_path)
+    text_pdf = tmp_path / "text.pdf"
+    _text_pdf(text_pdf, white=False)
+    with pytest.raises(ValueError):
+        vv._execute_isolated_job("rects", str(text_pdf), 0, tmp_path / "out.json", None)
+
+
+def test_frozen_rects_worker_errors_fail_closed_as_failed_check(tmp_path, monkeypatch):
+    # Timeout, too-large and crash from the frozen worker rects job all become
+    # the invalid marker: the page falls back and counts as a failed check.
+    text_pdf = tmp_path / "text.pdf"
+    _text_pdf(text_pdf, white=False)
+    monkeypatch.delenv("DPO_INPROCESS_RENDER", raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+
+    class FlakyWorker:
+        def __init__(self, error):
+            self._error = error
+
+        def run_job(self, job, pdf_path, page_index, *, dpi, timeout_s):
+            if job == "rects":
+                raise self._error
+            return np.full((20, 20), 255, dtype=np.uint8)
+
+    errors = [
+        TimeoutError("PDFium job timed out"),
+        RuntimeError("rects payload too large"),
+        RuntimeError("worker crashed"),
+    ]
+    for error in errors:
+        monkeypatch.setattr(vv, "_ACTIVE_FROZEN_WORKER", FlakyWorker(error))
+        r = check_page_visual(
+            str(text_pdf), str(text_pdf), 1, limits_for_preset("good"), compare_sample_text=False
+        )
+        assert not r.ok, error
+        assert r.text_ink_lost, error
+        assert r.text_ink_check_failed, error
+        assert not r.text_ink_partly_checked, error
+    monkeypatch.setattr(vv, "_ACTIVE_FROZEN_WORKER", None)
+
+
+def test_reexec_rects_failure_fails_closed_as_failed_check(tmp_path, monkeypatch):
+    text_pdf = tmp_path / "text.pdf"
+    _text_pdf(text_pdf, white=False)
+    monkeypatch.delenv("DPO_INPROCESS_RENDER", raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(vv, "_ACTIVE_FROZEN_WORKER", None)
+    monkeypatch.setattr(
+        vv, "render_grey_safe", lambda *a, **k: np.full((20, 20), 255, dtype=np.uint8)
+    )
+
+    def too_large(**kwargs):
+        raise TimeoutError("PDFium job timed out")
+
+    monkeypatch.setattr(vv, "_run_frozen_reexec_job", too_large)
+    r = check_page_visual(
+        str(text_pdf), str(text_pdf), 1, limits_for_preset("good"), compare_sample_text=False
+    )
+    assert not r.ok
+    assert r.text_ink_check_failed
+    assert not r.text_ink_partly_checked
+
+
+def test_spawn_rects_timeout_fails_closed_as_failed_check(tmp_path, monkeypatch):
+    text_pdf = tmp_path / "text.pdf"
+    _text_pdf(text_pdf, white=False)
+    monkeypatch.delenv("DPO_INPROCESS_RENDER", raising=False)
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.setattr(
+        vv, "render_grey_safe", lambda *a, **k: np.full((20, 20), 255, dtype=np.uint8)
+    )
+
+    def timed_out(*args, **kwargs):
+        raise TimeoutError("PDFium job timed out")
+
+    monkeypatch.setattr(vv, "_run_spawn_job", timed_out)
+    r = check_page_visual(
+        str(text_pdf), str(text_pdf), 1, limits_for_preset("good"), compare_sample_text=False
+    )
+    assert not r.ok
+    assert r.text_ink_check_failed
+    assert not r.text_ink_partly_checked
+
+
+def test_worker_over_cap_marker_is_partly_checked(tmp_path, monkeypatch):
+    # The worker stops at the raw cap and reports over_cap with a tiny payload
+    # instead of serialising every rect: the page fails closed as over-cap.
+    text_pdf = tmp_path / "text.pdf"
+    _text_pdf(text_pdf, white=False)
+    monkeypatch.setattr(
+        vv,
+        "_page_text_rects_inprocess",
+        lambda *a, **k: {"rects": [], "crop": None, "rotation": 0, "over_cap": True},
+    )
+    payload = text_rects_safe(str(text_pdf), 0)
+    assert payload is not None
+    assert payload["over_cap"] is True
+    out = tmp_path / "out.json"
+    vv._execute_isolated_job("rects", str(text_pdf), 0, out, None)
+    assert len(out.read_text(encoding="utf-8")) < 1000
+    r = check_page_visual(
+        str(text_pdf), str(text_pdf), 1, limits_for_preset("good"), compare_sample_text=False
+    )
+    assert not r.ok
+    assert r.text_ink_partly_checked
+    assert not r.text_ink_check_failed
 
 
 def test_text_page_numbers_shared_resources_and_form_xobject(tmp_path):

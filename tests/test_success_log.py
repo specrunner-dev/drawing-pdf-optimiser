@@ -30,6 +30,7 @@ def test_successful_run_writes_one_summary_line(compressible_pdf, tmp_path):
     assert "checks=on" in line
     assert "pages_checked=3/3" in line
     assert "ink_partly_checked_pages=0" in line
+    assert "ink_check_failed_pages=0" in line
     assert r.details["ink_check_failed_pages"] == 0
     assert r.details["ink_partly_checked_pages"] == 0
     assert f"size_in={r.bytes_in}" in line
@@ -166,6 +167,49 @@ def test_bad_ink_partly_count_writes_question_mark_not_dropped():
     for line in lines:
         assert "ink_partly_checked_pages=?" in line
         assert "pages_checked=3/3" in line
+
+
+def test_success_line_carries_failed_count_and_bounds_elapsed_and_counts():
+    # ink_check_failed_pages is on the line; NaN/inf elapsed and unbounded
+    # counts become "?" instead of writing nan/inf or a huge number.
+    run_log.log_success(
+        preset="good",
+        checks_on=True,
+        pages_checked=3,
+        pages_total=3,
+        pages_ink_partly_checked=1,
+        pages_ink_check_failed=2,
+        bytes_in=100,
+        bytes_out=50,
+        elapsed_s=float("nan"),
+        file_name="plans.pdf",
+        version="1.1.0b1",
+    )
+    line = _success_lines()[0]
+    assert "ink_check_failed_pages=2" in line
+    assert "ink_partly_checked_pages=1" in line
+    assert "elapsed_s=? " in line
+
+    run_log.log_success(
+        preset="good",
+        checks_on=True,
+        pages_checked=10**30,
+        pages_total=-1,
+        pages_ink_partly_checked=10**30,
+        pages_ink_check_failed=float("inf"),
+        bytes_in=100,
+        bytes_out=50,
+        elapsed_s=float("inf"),
+        file_name="plans.pdf",
+        version="1.1.0b1",
+    )
+    line = _success_lines()[1]
+    assert "pages_checked=?/?" in line
+    assert "ink_partly_checked_pages=?" in line
+    assert "ink_check_failed_pages=?" in line
+    assert "elapsed_s=? " in line
+    assert "nan" not in line
+    assert "inf" not in line
 
 
 def test_log_success_never_raises(monkeypatch, tmp_path):

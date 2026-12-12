@@ -41,6 +41,12 @@ _ACTIVE_VISUAL_POOL: ThreadPoolExecutor | None = None
 _MAX_JOB_FRAME_BYTES = 4096
 _MAX_REPLY_FRAME_BYTES = 256 * 1024
 _MAX_TEXT_ALL_FILE_BYTES = 16 * 1024 * 1024
+# Rects payloads get their own explicit bound, sized for the ink raw cap
+# (_TEXT_INK_MAX_RAW_RECTS, 500,000 rects): at most 128 bytes of JSON per rect
+# (four float reprs plus separators, worst case) is 64,000,000 bytes, under
+# this 64 MiB limit. A page past the raw cap is reported over-cap by the worker
+# as a tiny marker payload instead, so it never serialises past this bound.
+_MAX_RECTS_PAYLOAD_BYTES = 64 * 1024 * 1024
 _PDFIUM_INPROCESS_LOCK = threading.Lock()
 _TLS_FROZEN_WORKER = threading.local()
 _PAGE_SIZE_CACHE_MAX = 8
@@ -377,7 +383,8 @@ def _resources_have_font(resources) -> bool:
 # examination per page and the wall-time budget below is the binding limit).
 # A scan stopped by a limit has not finished: its result is never cached, so
 # later pages sharing that resources object rescan with their own share. A
-# wall-time budget bounds the whole scan on top of that, enforced inside each
+# soft wall-time budget bounds the whole scan on top of that (checked between
+# XObjects, so one slow call can overrun it slightly), enforced inside each
 # page's XObject walk as well as between pages; when it runs out the caller
 # falls back to the default sampling with no text pages at all. Text behind a
 # form XObject past the per-dictionary cap is best effort only.
@@ -623,7 +630,12 @@ def _validate_rects_payload(data) -> dict:
     rotation = data.get("rotation", 0)
     if isinstance(rotation, bool) or not isinstance(rotation, (int, float)) or not math.isfinite(float(rotation)):
         raise RuntimeError("rects payload has a bad rotation")
-    return {"rects": rects, "crop": crop_out, "rotation": int(rotation)}
+    return {
+        "rects": rects,
+        "crop": crop_out,
+        "rotation": int(rotation),
+        "over_cap": bool(data.get("over_cap")),
+    }
 
 
 # Returned when a rects payload arrived but failed validation. The ink check treats
@@ -641,7 +653,7 @@ def _validated_or_invalid(data) -> dict:
 
 def _load_rects_payload(path: Path) -> dict:
     size = path.stat().st_size
-    if size > _MAX_TEXT_ALL_FILE_BYTES:
+    if size > _MAX_RECTS_PAYLOAD_BYTES:
         raise RuntimeError("rects payload too large")
     return _validate_rects_payload(json.loads(path.read_text(encoding="utf-8")))
 
@@ -658,7 +670,7 @@ def _execute_isolated_job(
         np.save(out, arr, allow_pickle=False)
     elif job == "rects":
         payload = json.dumps(_page_text_rects_inprocess(pdf_path, page_index), ensure_ascii=True)
-        if len(payload.encode("utf-8")) > _MAX_TEXT_ALL_FILE_BYTES:
+        if len(payload.encode("utf-8")) > _MAX_RECTS_PAYLOAD_BYTES:
             raise ValueError("rects payload too large")
         out.write_text(payload, encoding="utf-8")
     elif job == "text":
@@ -815,7 +827,8 @@ def _page_text_rects_inprocess(pdf_path: str, page_index: int) -> dict:
 
     Any nonzero rotation is reported and no boxes are collected for a rotated page;
     the ink check only maps boxes to pixels where PDF coordinates line up with the
-    render of an unrotated page.
+    render of an unrotated page. A page with more rects than the ink raw cap
+    reports over_cap instead of collecting (and serialising) every rect.
     """
     with _PDFIUM_INPROCESS_LOCK:
         doc = pdfium.PdfDocument(pdf_path)
@@ -834,7 +847,15 @@ def _page_text_rects_inprocess(pdf_path: str, page_index: int) -> dict:
             if rotation == 0:
                 tp = page.get_textpage()
                 try:
-                    for i in range(tp.count_rects()):
+                    total = tp.count_rects()
+                    if total > _TEXT_INK_MAX_RAW_RECTS:
+                        return {
+                            "rects": [],
+                            "crop": crop_out,
+                            "rotation": rotation,
+                            "over_cap": True,
+                        }
+                    for i in range(total):
                         rect = tp.get_rect(i)
                         rects.append([float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])])
                 finally:
@@ -1450,27 +1471,36 @@ def page_text_safe(pdf_path: str, page_index: int) -> str | None:
 def text_rects_safe(pdf_path: str, page_index: int) -> dict | None:
     """Text run boxes for one page via the same isolation routes as page text.
 
-    A payload that arrives but fails validation becomes the invalid sentinel, so
-    only that page fails closed. A payload that never arrives returns None and
-    the ink check is skipped for that page.
+    Every failure to deliver usable boxes becomes the invalid sentinel, so
+    only that page fails closed as a failed ink check: a payload that arrives
+    but fails validation, a payload over the size limit, a worker timeout or
+    crash, and a missing result all take that path on every route. Nothing is
+    silently skipped.
     """
     if os.environ.get("DPO_INPROCESS_RENDER") == "1":
         try:
             raw = _page_text_rects_inprocess(pdf_path, page_index)
+        except OptimiseCancelled:
+            raise
         except Exception:
-            return None
+            return dict(_INVALID_RECTS_PAYLOAD)
         return _validated_or_invalid(raw)
     try:
         if getattr(sys, "frozen", False):
             worker = _active_frozen_worker()
             if worker is not None:
-                result = worker.run_job(
-                    "rects",
-                    pdf_path,
-                    page_index,
-                    dpi=None,
-                    timeout_s=_TEXT_TIMEOUT_S,
-                )
+                try:
+                    result = worker.run_job(
+                        "rects",
+                        pdf_path,
+                        page_index,
+                        dpi=None,
+                        timeout_s=_TEXT_TIMEOUT_S,
+                    )
+                except OptimiseCancelled:
+                    raise
+                except Exception:
+                    return dict(_INVALID_RECTS_PAYLOAD)
                 return _validated_or_invalid(result)
             try:
                 return _run_frozen_reexec_job(
@@ -1480,7 +1510,9 @@ def text_rects_safe(pdf_path: str, page_index: int) -> dict | None:
                     dpi=None,
                     timeout_s=_TEXT_TIMEOUT_S,
                 )
-            except (RuntimeError, ValueError):
+            except OptimiseCancelled:
+                raise
+            except Exception:
                 return dict(_INVALID_RECTS_PAYLOAD)
         payload = _run_spawn_job(
             _rects_worker,
@@ -1491,7 +1523,7 @@ def text_rects_safe(pdf_path: str, page_index: int) -> dict | None:
     except OptimiseCancelled:
         raise
     except Exception:
-        return None
+        return dict(_INVALID_RECTS_PAYLOAD)
 
 
 # Ink in a text run box means a pixel darker than this grey value. 170 catches black
@@ -1537,15 +1569,20 @@ def _text_ink_check(
     after _TEXT_INK_MAX_RAW_RECTS entries: a page past that cap is partly
     checked and fails closed (ink lost), so the caller falls back on that page
     alone and records the partly-checked flag in the run log summary.
-    partly_checked is True only in that over-cap case. An invalid payload
-    (non-finite values, malformed entries) is a failed check instead: also ink
-    lost and fail closed, but reported separately and never counted as partly
-    checked.
+    partly_checked is True only in that over-cap case. A missing payload
+    (None), a non-dict payload, and an invalid payload (non-finite values,
+    malformed entries) are a failed check instead: also ink lost and fail
+    closed, but reported separately and never counted as partly checked. A
+    worker-reported over_cap marker is the over-cap case without the rects.
     """
-    if not isinstance(payload, dict) or ref.shape != cand.shape:
+    if ref.shape != cand.shape:
         return False, False, False
+    if not isinstance(payload, dict):
+        return True, False, True
     if payload.get("invalid"):
         return True, False, True
+    if payload.get("over_cap"):
+        return True, True, False
     rotation = payload.get("rotation", 0)
     if not isinstance(rotation, (int, float)) or not math.isfinite(float(rotation)):
         return True, False, True

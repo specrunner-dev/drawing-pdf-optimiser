@@ -7,6 +7,7 @@ computer. Nothing is sent anywhere.
 from __future__ import annotations
 
 import errno
+import math
 import os
 import platform
 import re
@@ -302,15 +303,36 @@ def _append_log_text(body: str, path: Path) -> None:
         pass
 
 
+_COUNT_MAX = 999_999_999
+
+
 def _count_token(value) -> str:
-    """A count for the summary line, or '?' when it cannot be read as an int.
+    """A bounded count for the summary line, or '?' when it cannot be read as one.
 
     A bad count must not drop the whole success line, so this never raises.
+    Counts outside 0 to _COUNT_MAX (negative, huge, NaN, inf, unreadable) are
+    written as '?' so one bad value cannot produce an unbounded log line.
     """
     try:
-        return str(int(value))
+        count = int(value)
     except (TypeError, ValueError, OverflowError):
         return "?"
+    if count < 0 or count > _COUNT_MAX:
+        return "?"
+    return str(count)
+
+
+def _elapsed_token(elapsed_s) -> str:
+    """Elapsed seconds for the summary line, or '?' when not a bounded finite value."""
+    if elapsed_s is None:
+        return "?"
+    try:
+        elapsed = float(elapsed_s)
+    except (TypeError, ValueError, OverflowError):
+        return "?"
+    if not math.isfinite(elapsed) or abs(elapsed) > _COUNT_MAX:
+        return "?"
+    return f"{elapsed:.1f}"
 
 
 def log_success(
@@ -320,6 +342,7 @@ def log_success(
     pages_checked: int = 0,
     pages_total: int = 0,
     pages_ink_partly_checked: int = 0,
+    pages_ink_check_failed: int = 0,
     bytes_in: int | None = None,
     bytes_out: int | None = None,
     elapsed_s: float | None = None,
@@ -334,10 +357,7 @@ def log_success(
     try:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S %z")
         name = _safe_file_name(file_name)
-        try:
-            elapsed = f"{float(elapsed_s):.1f}" if elapsed_s is not None else "?"
-        except (TypeError, ValueError, OverflowError):
-            elapsed = "?"
+        elapsed = _elapsed_token(elapsed_s)
         line = (
             f"=== {stamp} success"
             f" version={version or '?'}"
@@ -345,6 +365,7 @@ def log_success(
             f" checks={'on' if checks_on else 'off'}"
             f" pages_checked={_count_token(pages_checked)}/{_count_token(pages_total)}"
             f" ink_partly_checked_pages={_count_token(pages_ink_partly_checked)}"
+            f" ink_check_failed_pages={_count_token(pages_ink_check_failed)}"
             f" size_in={bytes_in if bytes_in is not None else '?'}"
             f" size_out={bytes_out if bytes_out is not None else '?'}"
             f" elapsed_s={elapsed}"
