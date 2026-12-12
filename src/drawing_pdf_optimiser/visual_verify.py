@@ -35,6 +35,11 @@ _CHECK_POLL_S = 0.2
 _CHECK_POOL_CLOSE_JOIN_TIMEOUT_S = 10.0
 _MAX_POOL_RESULT_BYTES = 1024 * 1024
 _MAX_POOL_RESULT_REASON_CHARS = 200
+# Plausible ranges for worker pixel counts: px_not_explained is bounded by
+# the shape-mismatch sentinel _compare_grey returns, max_px_diff is a
+# grey difference and so at most 255.
+_MAX_POOL_PX_NOT_EXPLAINED = 10**9
+_MAX_POOL_PX_DIFF = 255
 # A helper that never prints its READY line must not hang the run (or block Cancel).
 _HELPER_READY_TIMEOUT_S = 60.0
 _HELPER_READY_POLL_S = 0.1
@@ -55,6 +60,8 @@ _CHECK_POOL_HELPERS = 0
 _CHECK_POOL_TERMINATE_GENERATION = 0
 _CHECK_PASS_ACTIVE = False
 _WORKER_PARENT_PID: int | None = None
+_WORKER_PAGE_REGISTRY: Any | None = None
+_PENDING_WORKER_REGISTRY: Any | None = None
 _MAX_JOB_FRAME_BYTES = 4096
 _MAX_REPLY_FRAME_BYTES = 256 * 1024
 _MAX_TEXT_ALL_FILE_BYTES = 16 * 1024 * 1024
@@ -336,11 +343,19 @@ def user_fallback_reason(detail: Any) -> str:
     """Short plain reason a page was left as the original, for display.
 
     Accepts a PageVisualResult or its plain-dict form (the shape stored in
-    result.details). Unknown internal reasons fall back to the recorded
-    flags, then to a generic phrase. Only fixed plain phrases are returned,
-    never free text from a check result, so the result is safe to show and
-    safe to write to the run log.
+    result.details). The ink-check outcome flags are checked first: a
+    failed ink check (including a timed-out or crashed text fetch, which
+    the check reports as failed) and an over-cap partly checked page both
+    carry the internal reason "text ink lost", but the user must see the
+    real reason instead. Unknown internal reasons then fall back to the
+    recorded flags, then to a generic phrase. Only fixed plain phrases
+    are returned, never free text from a check result, so the result is
+    safe to show and safe to write to the run log.
     """
+    if _detail_field(detail, "text_ink_check_failed", False):
+        return "text check could not finish"
+    if _detail_field(detail, "text_ink_partly_checked", False):
+        return "too much text to check"
     raw = str(_detail_field(detail, "reason", "") or "")
     if raw == "text differs":
         return "text changed"
@@ -2007,10 +2022,11 @@ def resolve_visual_helpers_for_find_failing() -> int:
     return helpers
 
 
-def _init_check_worker() -> None:
+def _init_check_worker(registry=None) -> None:
     # Each pool worker is its own process, so the in-process PDFium route runs
     # there without contending for the parent process lock.
-    global _WORKER_PARENT_PID
+    global _WORKER_PARENT_PID, _WORKER_PAGE_REGISTRY
+    _WORKER_PAGE_REGISTRY = registry
     os.environ["DPO_INPROCESS_RENDER"] = "1"
     # Record the real parent at worker start. Comparing against this (rather
     # than against init) keeps workers alive when the app itself runs as
@@ -2068,6 +2084,24 @@ def _check_page_worker(task) -> str:
 # simulating worker by monkeypatching this name in the parent.
 _CHECK_PAGE_WORKER = _check_page_worker
 
+
+def _check_page_entry(task, worker_fn, slot):
+    """Mark which worker pid picked up this page, then run the page worker.
+
+    The mark lets the parent label a timed-out page per worker: a page
+    whose marked pid shows a crash exit code crashed, while a page whose
+    marked pid is still running timed out. The registry reaches the
+    worker through the pool initializer (the only way a synchronized
+    array may be shared with spawn workers); marking never affects the
+    check itself and any registry problem is ignored.
+    """
+    try:
+        if _WORKER_PAGE_REGISTRY is not None:
+            _WORKER_PAGE_REGISTRY[slot] = os.getpid()
+    except Exception:
+        pass
+    return worker_fn(task)
+
 _POOL_RESULT_KEYS = frozenset(
     {
         "page",
@@ -2102,14 +2136,19 @@ def _is_plain_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _page_result_from_pool_payload(page_number: int, raw: Any) -> PageVisualResult:
+def _page_result_from_pool_payload(
+    page_number: int, raw: Any, limits: VisualLimits | None = None
+) -> PageVisualResult:
     """Build a result from a worker JSON payload, failing closed if malformed.
 
     Only a JSON text payload within the size bound, decoding to an object
     with exactly the expected keys and plain-typed values for the expected
-    page, is accepted. Anything else (bad JSON, wrong types, missing or
-    extra keys, a different page, oversize) returns a failed result for
-    this page only, so the page falls back to the original.
+    page, within plausible numeric ranges, is accepted. Anything else
+    (bad JSON, wrong types, missing or extra keys, a different page,
+    oversize, out-of-range numbers) returns a failed result for this
+    page only, so the page falls back to the original. When ``limits``
+    is given, a payload claiming ok while its pixel count or displacement
+    exceeds those limits is likewise malformed.
     """
     try:
         if isinstance(raw, (str, bytes, bytearray)):
@@ -2132,16 +2171,30 @@ def _page_result_from_pool_payload(page_number: int, raw: Any) -> PageVisualResu
         ):
             if not isinstance(payload[key], bool):
                 return _invalid_pool_result(page_number)
-        for key in ("px_not_explained", "max_px_diff"):
-            if not _is_plain_int(payload[key]) or payload[key] < 0:
-                return _invalid_pool_result(page_number)
+        if not _is_plain_int(payload["px_not_explained"]) or not (
+            0 <= payload["px_not_explained"] <= _MAX_POOL_PX_NOT_EXPLAINED
+        ):
+            return _invalid_pool_result(page_number)
+        if not _is_plain_int(payload["max_px_diff"]) or not (
+            0 <= payload["max_px_diff"] <= _MAX_POOL_PX_DIFF
+        ):
+            return _invalid_pool_result(page_number)
         disp = payload["max_disp_mm"]
         if disp is not None:
             if isinstance(disp, bool) or not isinstance(disp, (int, float)):
                 return _invalid_pool_result(page_number)
-            if not math.isfinite(float(disp)):
+            if not math.isfinite(float(disp)) or float(disp) < 0:
                 return _invalid_pool_result(page_number)
             disp = float(disp)
+        if payload["ok"] and limits is not None:
+            if payload["px_not_explained"] > limits.max_px_not_explained_1px:
+                return _invalid_pool_result(page_number)
+            if (
+                disp is not None
+                and limits.max_dark_displacement_mm is not None
+                and disp > limits.max_dark_displacement_mm
+            ):
+                return _invalid_pool_result(page_number)
         reason = payload["reason"]
         if not isinstance(reason, str) or len(reason) > _MAX_POOL_RESULT_REASON_CHARS:
             return _invalid_pool_result(page_number)
@@ -2240,6 +2293,42 @@ def _tracked_pool_worker_crashed(tracked: list) -> bool:
     return any(_proc_crashed(proc) for proc in tracked)
 
 
+def _timed_out_reasons(timed_out, tracked, registry, slot_by_page) -> dict[int, str]:
+    """Crash or timeout label per timed-out page.
+
+    When workers marked the pid that picked up each page, the label is
+    per page: crashed only when that page's own worker shows a crash
+    exit. Without marks (for example a fake pool in tests) the
+    pass-level label applies: crashed when any tracked worker crashed.
+    """
+    crashed_pids = {
+        proc.pid
+        for proc in tracked
+        if _proc_crashed(proc) and _is_plain_int(getattr(proc, "pid", None))
+    }
+    marks: list = []
+    if registry is not None:
+        try:
+            marks = list(registry)
+        except Exception:
+            marks = []
+    if not any(marks):
+        label = (
+            "check worker crashed"
+            if _tracked_pool_worker_crashed(tracked)
+            else "page check timed out"
+        )
+        return {page: label for page in timed_out}
+    reasons: dict[int, str] = {}
+    for page in timed_out:
+        slot = slot_by_page.get(page)
+        pid = marks[slot] if slot is not None and 0 <= slot < len(marks) else 0
+        reasons[page] = (
+            "check worker crashed" if pid in crashed_pids else "page check timed out"
+        )
+    return reasons
+
+
 def _terminate_check_pool(pool=None) -> None:
     """Terminate a check pool (the given one, else the active pool), bounded.
 
@@ -2317,6 +2406,7 @@ def _new_check_pool(helpers: int):
     return ctx.Pool(
         processes=helpers,
         initializer=_init_check_worker,
+        initargs=(_PENDING_WORKER_REGISTRY,),
         maxtasksperchild=100,
     )
 
@@ -2427,6 +2517,7 @@ def find_failing_pages(
         back to the thread path for all pages.
         """
         global _CHECK_POOL, _CHECK_POOL_HELPERS, _CHECK_PASS_ACTIVE
+        global _PENDING_WORKER_REGISTRY
         nonlocal completed
         if _terminate_requested():
             raise OptimiseCancelled()
@@ -2438,10 +2529,22 @@ def find_failing_pages(
             _CHECK_PASS_ACTIVE = False
             return True
         try:
+            worker_registry = mp.get_context("spawn").Array(
+                "q", [0] * len(page_list)
+            )
+        except Exception:
+            worker_registry = None
+        # Workers receive the registry through the pool initializer;
+        # _new_check_pool reads this pending global. It is cleared as
+        # soon as the pool exists, because the workers already hold it.
+        _PENDING_WORKER_REGISTRY = worker_registry
+        try:
             pool = _new_check_pool(helpers)
         except Exception:
+            _PENDING_WORKER_REGISTRY = None
             _CHECK_PASS_ACTIVE = False
             return False
+        _PENDING_WORKER_REGISTRY = None
         _CHECK_POOL = pool
         _CHECK_POOL_HELPERS = helpers
         tracked_workers: list = []
@@ -2452,6 +2555,7 @@ def find_failing_pages(
             _terminate_check_pool(pool)
             _CHECK_PASS_ACTIVE = False
             raise OptimiseCancelled()
+        slot_by_page = {page: slot for slot, page in enumerate(page_list)}
         before = len(results)
         saved_completed = completed
         pending: dict = {}
@@ -2464,7 +2568,10 @@ def find_failing_pages(
             while to_submit and len(pending) < helpers:
                 p = to_submit.pop(0)
                 task = (ref_path, cand_path, p, limits, compare_sample_text)
-                pending[pool.apply_async(_CHECK_PAGE_WORKER, (task,))] = (
+                pending[pool.apply_async(
+                    _check_page_entry,
+                    (task, _CHECK_PAGE_WORKER, slot_by_page[p]),
+                )] = (
                     p,
                     time.monotonic() + _CHECK_PAGE_DEADLINE_S,
                 )
@@ -2480,7 +2587,7 @@ def find_failing_pages(
                     page_number, _deadline = pending.pop(async_result)
                     data = async_result.get()
                     results.append(
-                        _page_result_from_pool_payload(page_number, data)
+                        _page_result_from_pool_payload(page_number, data, limits)
                     )
                     _refresh_tracked_pool_workers(pool, tracked_workers)
                     done_pages.add(page_number)
@@ -2489,7 +2596,10 @@ def find_failing_pages(
                     while to_submit and len(pending) < helpers:
                         p = to_submit.pop(0)
                         task = (ref_path, cand_path, p, limits, compare_sample_text)
-                        pending[pool.apply_async(_CHECK_PAGE_WORKER, (task,))] = (
+                        pending[pool.apply_async(
+                    _check_page_entry,
+                    (task, _CHECK_PAGE_WORKER, slot_by_page[p]),
+                )] = (
                             p,
                             time.monotonic() + _CHECK_PAGE_DEADLINE_S,
                         )
@@ -2503,10 +2613,8 @@ def find_failing_pages(
                 ]
                 if timed_out:
                     _refresh_tracked_pool_workers(pool, tracked_workers)
-                    reason = (
-                        "check worker crashed"
-                        if _tracked_pool_worker_crashed(tracked_workers)
-                        else "page check timed out"
+                    reasons_by_page = _timed_out_reasons(
+                        timed_out, tracked_workers, worker_registry, slot_by_page
                     )
                     _terminate_check_pool(pool)
                     for page_number in timed_out:
@@ -2518,7 +2626,7 @@ def find_failing_pages(
                                 px_not_explained=0,
                                 max_px_diff=0,
                                 max_disp_mm=None,
-                                reason=reason,
+                                reason=reasons_by_page[page_number],
                                 skipped_render=False,
                             )
                         )

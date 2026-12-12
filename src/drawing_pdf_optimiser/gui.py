@@ -1676,7 +1676,24 @@ def _shutdown_pools() -> None:
         pass
 
 
-def _on_app_exit() -> None:
+_POOL_SHUTDOWN_THREAD: threading.Thread | None = None
+_POOL_SHUTDOWN_JOIN_TIMEOUT_S = 3.0
+
+
+def _start_pool_shutdown() -> threading.Thread:
+    global _POOL_SHUTDOWN_THREAD
+    thread = _POOL_SHUTDOWN_THREAD
+    if thread is not None and thread.is_alive():
+        return thread
+    thread = threading.Thread(
+        target=_shutdown_pools, name="dpo-pool-shutdown", daemon=True
+    )
+    _POOL_SHUTDOWN_THREAD = thread
+    thread.start()
+    return thread
+
+
+def _begin_app_exit() -> None:
     if _MAIN_UI is not None:
         _MAIN_UI._cancel.set()
         dismiss = getattr(_MAIN_UI, "_dismiss_inline_prompt", None)
@@ -1686,14 +1703,31 @@ def _on_app_exit() -> None:
             except Exception:
                 pass
     _resolve_pending_encrypt_prompt(skip=True)
+
+
+def _on_app_exit() -> None:
+    _begin_app_exit()
     # Pool termination can block for many seconds while stuck workers are
     # killed, so it must not run on the GUI thread: the window would
     # freeze on close (and on cancel paths that reach exit). The cancel
     # flag above already stops the worker at its next poll; the bounded
-    # termination itself finishes on this daemon thread.
-    threading.Thread(
-        target=_shutdown_pools, name="dpo-pool-shutdown", daemon=True
-    ).start()
+    # termination itself finishes on the background thread. The atexit
+    # handler below joins that thread briefly at final teardown.
+    _start_pool_shutdown()
+
+
+def _on_app_exit_at_exit() -> None:
+    """Atexit handler: start pool shutdown if needed, then join it briefly.
+
+    The join is bounded so a stuck termination cannot hang interpreter
+    exit, but normal termination (cadcomp pool, frozen worker, check
+    pool) completes before the process exits instead of being abandoned
+    when the daemon thread is cut off.
+    """
+    _begin_app_exit()
+    thread = _start_pool_shutdown()
+    if thread is not threading.current_thread():
+        thread.join(timeout=_POOL_SHUTDOWN_JOIN_TIMEOUT_S)
 
 
 def _make_root() -> tk.Tk:
@@ -1722,7 +1756,7 @@ def main() -> None:
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", _close_window)
-    atexit.register(_on_app_exit)
+    atexit.register(_on_app_exit_at_exit)
     root.mainloop()
 
 

@@ -1316,6 +1316,36 @@ def test_process_pool_hang_after_worker_recycle_is_labelled_timeout(
         assert by_page[page_number].ok, page_number
 
 
+def test_process_pool_mixed_crash_and_hang_labelled_per_page(
+    tmp_path, monkeypatch
+):
+    # One in-flight page crashes its worker and the other hangs: the
+    # crashed page must read as a crash and the hung page as a timeout,
+    # not one pass-level label for both.
+    import time
+
+    ref = tmp_path / "mixed_ref.pdf"
+    cand = tmp_path / "mixed_cand.pdf"
+    _multi_page_dense_pdf(ref)
+    _multi_page_dense_pdf(cand)
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
+    monkeypatch.setattr(vv, "_CHECK_PAGE_DEADLINE_S", 6.0)
+    monkeypatch.setattr(vv, "_CHECK_PAGE_WORKER", _simulated_check_worker)
+    monkeypatch.setenv(_TEST_CRASH_PAGE_ENV, "1")
+    monkeypatch.setenv(_TEST_HANG_PAGE_ENV, "2")
+    start = time.monotonic()
+    failed, results = vv.find_failing_pages(
+        str(ref), str(cand), limits_for_preset("best"), compare_sample_text=False
+    )
+    assert time.monotonic() - start < 60
+    assert failed == [1, 2]
+    by_page = {r.page: r for r in results}
+    assert by_page[1].reason == "check worker crashed"
+    assert by_page[2].reason == "page check timed out"
+    for page_number in (3, 4):
+        assert by_page[page_number].ok, page_number
+
+
 def test_cancel_during_parallel_checks_stops_the_run(tmp_path, monkeypatch):
     import time
 

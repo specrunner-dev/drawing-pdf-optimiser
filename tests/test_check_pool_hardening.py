@@ -11,7 +11,7 @@ import pytest
 import drawing_pdf_optimiser.gui as gui
 import drawing_pdf_optimiser.visual_verify as vv
 from drawing_pdf_optimiser.errors import OptimiseCancelled
-from drawing_pdf_optimiser.visual_verify import limits_for_preset
+from drawing_pdf_optimiser.visual_verify import PageVisualResult, limits_for_preset
 
 
 def _valid_payload(_page=1, **over):
@@ -152,8 +152,12 @@ def test_pool_payload_valid_values_pass_validation():
         _valid_payload(1, page=True),
         _valid_payload(1, px_not_explained=-1),
         _valid_payload(1, px_not_explained=True),
+        _valid_payload(1, px_not_explained=10**9 + 1),
         _valid_payload(1, max_px_diff=1.5),
+        _valid_payload(1, max_px_diff=256),
+        _valid_payload(1, max_px_diff=-1),
         _valid_payload(1, max_disp_mm="x"),
+        _valid_payload(1, max_disp_mm=-0.5),
         _valid_payload(1, reason=123),
         _valid_payload(1, reason="x" * 201),
         _valid_payload(1, reason="a\rb"),
@@ -170,6 +174,30 @@ def test_pool_payload_malformed_fails_closed(raw):
     assert result.reason == "invalid check result"
     assert result.text_ink_lost is False
     assert result.text_ink_check_failed is False
+
+
+def test_pool_payload_ok_must_respect_limits():
+    good = limits_for_preset("good")
+    better = limits_for_preset("better")
+    # ok=true while a pixel count exceeds the limit is malformed.
+    over_px = _valid_payload(1, px_not_explained=501)
+    result = vv._page_result_from_pool_payload(1, over_px, good)
+    assert result.ok is False
+    assert result.reason == "invalid check result"
+    # The same counts with ok=false are a legitimate failed page.
+    failed_px = _valid_payload(1, ok=False, px_not_explained=501, reason="render beyond 1 px tolerance")
+    assert vv._page_result_from_pool_payload(1, failed_px, good).ok is False
+    assert vv._page_result_from_pool_payload(1, failed_px, good).reason == "render beyond 1 px tolerance"
+    # At the limit is accepted.
+    at_limit = _valid_payload(1, px_not_explained=500)
+    assert vv._page_result_from_pool_payload(1, at_limit, good).ok is True
+    # Displacement over the limit with ok=true is malformed; the good
+    # preset has no displacement limit, so the same payload passes there.
+    over_disp = _valid_payload(1, max_disp_mm=3.0)
+    assert vv._page_result_from_pool_payload(1, over_disp, better).reason == "invalid check result"
+    assert vv._page_result_from_pool_payload(1, over_disp, good).ok is True
+    # Without limits, no limit consistency check applies (unit seam).
+    assert vv._page_result_from_pool_payload(1, over_px).ok is True
 
 
 def test_pool_payload_nan_disp_fails_closed():
@@ -274,9 +302,12 @@ def test_terminate_during_process_pool_pass_stops_promptly(
 def test_terminate_during_thread_rerun_stops_promptly(
     monkeypatch, synthetic_vector_pdf
 ):
-    # Pool creation fails, so every page reruns on threads. A terminate
-    # from the progress callback (another thread in the real app) must
-    # stop the rerun instead of blocking in as_completed forever.
+    # Pool creation fails, so every page reruns on threads. The checks
+    # are deliberately slow (5 s in a worker thread) and the terminate
+    # is fired from inside the first check, so the rerun is always in
+    # flight when the terminate lands: deterministic under load, unlike
+    # finishing two fast pages first. The polling rerun must stop
+    # instead of blocking in as_completed forever.
     def no_pool(helpers):
         raise RuntimeError("no pool")
 
@@ -284,23 +315,28 @@ def test_terminate_during_thread_rerun_stops_promptly(
     monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
     fired = {"done": False}
 
-    def progress(_frac, _msg):
+    def slow_check(_ref, _cand, page, _limits, compare_sample_text=True):
         if not fired["done"]:
             fired["done"] = True
-            vv.terminate_active_visual_helpers()
+            threading.Timer(0.3, vv.terminate_active_visual_helpers).start()
+        time.sleep(5)
+        return PageVisualResult(
+            page=page, ok=True, text_same=True, px_not_explained=0,
+            max_px_diff=0, max_disp_mm=0.0, reason="",
+        )
 
+    monkeypatch.setattr(vv, "check_page_visual", slow_check)
     start = time.monotonic()
     with pytest.raises(OptimiseCancelled):
         vv.find_failing_pages(
             str(synthetic_vector_pdf),
             str(synthetic_vector_pdf),
             limits_for_preset("best"),
-            pages=[1, 2],
-            progress=progress,
+            pages=[1, 2, 1, 2, 1, 2],
             compare_sample_text=False,
         )
     assert fired["done"]
-    assert time.monotonic() - start < 20
+    assert time.monotonic() - start < 10
 
 
 def test_gui_exit_terminates_pools_off_gui_thread(monkeypatch):
@@ -327,6 +363,45 @@ def test_gui_exit_terminates_pools_off_gui_thread(monkeypatch):
         assert time.monotonic() - start < 1.0
         assert started.wait(timeout=3)
         assert seen["ident"] != threading.get_ident()
+    finally:
+        release.set()
+        gui._MAIN_UI = old_ui
+
+
+def test_gui_at_exit_joins_pool_shutdown_before_returning(monkeypatch):
+    # Final teardown (atexit) must give the background termination a
+    # bounded chance to finish instead of exiting mid-termination,
+    # while the GUI close path above stays non-blocking.
+    release = threading.Event()
+    started = threading.Event()
+    completed = threading.Event()
+
+    class _Frame:
+        _cancel = threading.Event()
+
+    def blocking_visual():
+        started.set()
+        release.wait(timeout=10)
+        completed.set()
+
+    monkeypatch.setattr(gui, "terminate_active_cadcomp_pool", lambda: None)
+    monkeypatch.setattr(gui, "terminate_active_frozen_worker", lambda: None)
+    monkeypatch.setattr(gui, "terminate_active_visual_helpers", blocking_visual)
+    monkeypatch.setattr(gui, "_POOL_SHUTDOWN_THREAD", None)
+    old_ui = gui._MAIN_UI
+    gui._MAIN_UI = _Frame()  # type: ignore[assignment]
+    exit_thread = threading.Thread(target=gui._on_app_exit_at_exit, daemon=True)
+    try:
+        exit_thread.start()
+        assert started.wait(timeout=3)
+        # Still inside the bounded join: termination has not completed.
+        assert exit_thread.is_alive()
+        assert not completed.is_set()
+        release.set()
+        exit_thread.join(timeout=5)
+        assert not exit_thread.is_alive()
+        # Termination completed before the atexit handler returned.
+        assert completed.is_set()
     finally:
         release.set()
         gui._MAIN_UI = old_ui

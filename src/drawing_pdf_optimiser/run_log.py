@@ -15,6 +15,7 @@ import stat
 import sys
 import time
 import traceback
+import unicodedata
 from pathlib import Path
 
 from .settings import APP_FOLDER_NAME
@@ -368,8 +369,14 @@ def _fallback_reasons_line(fallback_reasons) -> str:
         if number <= 0 or number > _COUNT_MAX or number in seen:
             continue
         seen.add(number)
+        # Drop Unicode format characters (category Cf, such as bidi
+        # controls) so a reason cannot visually reorder the log line;
+        # other control characters become '?'.
         flat = "".join(
-            "?" if ord(ch) < 32 or ord(ch) == 127 else ch for ch in str(reason or "")
+            ""
+            if unicodedata.category(ch) == "Cf"
+            else ("?" if ord(ch) < 32 or ord(ch) == 127 else ch)
+            for ch in str(reason or "")
         )
         flat = " ".join(flat.split())[:_FALLBACK_REASON_MAX_CHARS]
         pairs.append((number, flat or "page looks different"))

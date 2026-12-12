@@ -53,6 +53,30 @@ def test_user_fallback_reason_mapping(raw, plain):
     assert "\u2014" not in plain
 
 
+def test_ink_check_flags_take_precedence_over_internal_reason():
+    # Both ink outcomes carry the internal reason "text ink lost"; the
+    # user must see the real reason instead.
+    failed = _detail(reason="text ink lost", text_ink_lost=True, text_ink_check_failed=True)
+    assert user_fallback_reason(failed) == "text check could not finish"
+    partly = _detail(reason="text ink lost", text_ink_lost=True, text_ink_partly_checked=True)
+    assert user_fallback_reason(partly) == "too much text to check"
+    # A genuinely lost ink result (neither flag) still reads as ink lost.
+    assert user_fallback_reason(_detail(reason="text ink lost", text_ink_lost=True)) == "text ink lost"
+    # Object form behaves the same.
+    result = PageVisualResult(
+        page=2, ok=False, text_same=True, px_not_explained=0,
+        max_px_diff=0, max_disp_mm=None, reason="text ink lost",
+        text_ink_lost=True, text_ink_check_failed=True,
+    )
+    assert user_fallback_reason(result) == "text check could not finish"
+    result_partly = PageVisualResult(
+        page=2, ok=False, text_same=True, px_not_explained=0,
+        max_px_diff=0, max_disp_mm=None, reason="text ink lost",
+        text_ink_lost=True, text_ink_partly_checked=True,
+    )
+    assert user_fallback_reason(result_partly) == "too much text to check"
+
+
 def test_user_fallback_reason_from_object_and_flags():
     result = PageVisualResult(
         page=4, ok=False, text_same=False, px_not_explained=0,
@@ -143,6 +167,30 @@ def test_log_success_writes_capped_fallback_reasons_file_name_only(tmp_path):
     )
     assert str(tmp_path) not in fallback_line
     assert "secret folder" not in fallback_line
+
+
+def test_log_success_strips_unicode_format_chars(tmp_path):
+    path = run_log.log_success(
+        preset="good",
+        checks_on=True,
+        pages_checked=2,
+        pages_total=2,
+        bytes_in=1000,
+        bytes_out=500,
+        elapsed_s=0.1,
+        file_name="plans.pdf",
+        version="1.1.0b1",
+        fallback_reasons=[(1, "text\u202e changed\u200f"), (2, "image changed")],
+    )
+    assert path is not None
+    text = path.read_text(encoding="utf-8")
+    line = next(
+        item for item in text.splitlines() if item.startswith("fallback_reasons:")
+    )
+    assert "\u202e" not in line
+    assert "\u200f" not in line
+    assert "page 1: text changed" in line
+    assert "page 2: image changed" in line
 
 
 def test_optimise_message_and_log_carry_reasons(compressible_pdf, tmp_path, monkeypatch):
