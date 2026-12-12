@@ -1025,6 +1025,23 @@ def _multi_page_dense_pdf(path, *, white_page=None, pages=4) -> None:
     pdf.close()
 
 
+_TEST_CRASH_PAGE_ENV = "DPO_TEST_VISUAL_CRASH_PAGE"
+_TEST_HANG_PAGE_ENV = "DPO_TEST_VISUAL_HANG_PAGE"
+
+
+def _simulated_check_worker(task):
+    """Test-only pool worker: crash or hang on the env-named page, else delegate."""
+    import time as _time
+
+    _ref, _cand, page_number, _limits, _cmp = task
+    if os.environ.get(_TEST_CRASH_PAGE_ENV) == str(page_number):
+        os._exit(2)
+    if os.environ.get(_TEST_HANG_PAGE_ENV) == str(page_number):
+        while True:
+            _time.sleep(3600)
+    return vv._check_page_worker(task)
+
+
 def test_process_pool_matches_serial_per_page_results(tmp_path, monkeypatch):
     # The process pool must give exactly the serial per-page results.
     ref = tmp_path / "pool_ref.pdf"
@@ -1070,7 +1087,8 @@ def test_process_pool_worker_crash_fails_only_that_page(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
     monkeypatch.setattr(vv, "_CHECK_PAGE_DEADLINE_S", 3.0)
-    monkeypatch.setenv(vv._CHECK_CRASH_PAGE_ENV, "3")
+    monkeypatch.setattr(vv, "_CHECK_PAGE_WORKER", _simulated_check_worker)
+    monkeypatch.setenv(_TEST_CRASH_PAGE_ENV, "3")
     start = time.monotonic()
     failed, results = vv.find_failing_pages(
         str(ref), str(cand), limits, compare_sample_text=False
@@ -1079,7 +1097,7 @@ def test_process_pool_worker_crash_fails_only_that_page(tmp_path, monkeypatch):
     assert failed == [3]
     by_page = {r.page: r for r in results}
     assert by_page[3].ok is False
-    assert by_page[3].reason == "render failed"
+    assert by_page[3].reason == "check worker crashed"
     assert not by_page[3].text_ink_lost
     assert not by_page[3].text_ink_check_failed
     for page_number in (1, 2, 4):
@@ -1100,7 +1118,8 @@ def test_process_pool_worker_hang_times_out_and_fails_closed(tmp_path, monkeypat
     )
     monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
     monkeypatch.setattr(vv, "_CHECK_PAGE_DEADLINE_S", 3.0)
-    monkeypatch.setenv(vv._CHECK_HANG_PAGE_ENV, "2")
+    monkeypatch.setattr(vv, "_CHECK_PAGE_WORKER", _simulated_check_worker)
+    monkeypatch.setenv(_TEST_HANG_PAGE_ENV, "2")
     start = time.monotonic()
     failed, results = vv.find_failing_pages(
         str(ref), str(cand), limits, compare_sample_text=False
@@ -1109,7 +1128,7 @@ def test_process_pool_worker_hang_times_out_and_fails_closed(tmp_path, monkeypat
     assert failed == [2]
     by_page = {r.page: r for r in results}
     assert by_page[2].ok is False
-    assert by_page[2].reason == "render failed"
+    assert by_page[2].reason == "page check timed out"
     for page_number in (1, 3, 4):
         assert by_page[page_number] == serial[page_number - 1]
     assert vv._CHECK_POOL is None
@@ -1125,13 +1144,14 @@ def test_cancel_during_worker_hang_stops_promptly_without_orphans(tmp_path, monk
     _multi_page_dense_pdf(ref)
     _multi_page_dense_pdf(cand)
     monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
-    monkeypatch.setenv(vv._CHECK_HANG_PAGE_ENV, "1")
+    monkeypatch.setattr(vv, "_CHECK_PAGE_WORKER", _simulated_check_worker)
+    monkeypatch.setenv(_TEST_HANG_PAGE_ENV, "1")
     pool_pids = []
     original_new_pool = vv._new_check_pool
 
     def recording_pool(helpers):
         pool = original_new_pool(helpers)
-        pool_pids.extend(w.pid for w in pool._processes if w.pid is not None)
+        pool_pids.extend(w.pid for w in pool._pool if w.pid is not None)
         return pool
 
     monkeypatch.setattr(vv, "_new_check_pool", recording_pool)
@@ -1155,6 +1175,59 @@ def test_cancel_during_worker_hang_stops_promptly_without_orphans(tmp_path, monk
     for pid in pool_pids:
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+
+
+def test_terminate_before_pass_starts_is_not_cleared(tmp_path, monkeypatch):
+    # A terminate recorded just before the pass starts must stop the pass,
+    # not be cleared by the pass's own setup.
+    from drawing_pdf_optimiser.errors import OptimiseCancelled
+
+    ref = tmp_path / "term_ref.pdf"
+    cand = tmp_path / "term_cand.pdf"
+    _multi_page_dense_pdf(ref)
+    _multi_page_dense_pdf(cand)
+    monkeypatch.setattr(vv, "choose_visual_helpers", lambda **_: 2)
+    monkeypatch.setattr(vv, "_CHECK_POOL_TERMINATED", True)
+    with pytest.raises(OptimiseCancelled):
+        vv.find_failing_pages(
+            str(ref), str(cand), limits_for_preset("best"), compare_sample_text=False
+        )
+    assert vv._CHECK_POOL_TERMINATED is False
+
+
+def test_terminate_check_pool_after_crash_is_bounded():
+    # Termination must finish within a bound even when workers ignore the
+    # terminate request and join would never return on its own: survivors
+    # are killed and waiting stops.
+    import time
+
+    class FakeProc:
+        pid = 424242
+        killed = False
+
+        def is_alive(self):
+            return not self.killed
+
+        def kill(self):
+            self.killed = True
+
+    class FakePool:
+        def __init__(self):
+            self._pool = [FakeProc()]
+            self.terminated = False
+
+        def terminate(self):
+            self.terminated = True
+
+        def join(self):
+            return None
+
+    fake = FakePool()
+    start = time.monotonic()
+    vv._terminate_check_pool(fake)
+    assert time.monotonic() - start < 15
+    assert fake.terminated
+    assert fake._pool[0].killed
 
 
 def test_cancel_during_parallel_checks_stops_the_run(tmp_path, monkeypatch):
