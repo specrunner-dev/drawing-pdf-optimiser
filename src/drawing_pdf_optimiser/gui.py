@@ -23,7 +23,13 @@ from .run_log import log_failure, redact_path, redact_user_paths
 from .eta import EtaEstimator, format_eta
 from .io_util import cleanup_stale_temp_files
 from .outputs import ClashChoice, default_output_dir, resolve_output, validate_output_dir
-from .pipeline import OptimiseResult, linework_skip_user_line, optimise
+from .pipeline import (
+    OptimiseResult,
+    linework_skip_user_line,
+    optimise,
+    result_fallback_reason_lines,
+    result_fallback_reason_summary,
+)
 from .presets import PRESETS, PresetName
 from .settings import Settings, format_total_saved, load_settings, save_settings
 from .cadcomp import terminate_active_cadcomp_pool
@@ -1596,6 +1602,8 @@ class OptimiserFrame(ttk.Frame):
             + ", ".join(str(p) for p in r.fallback_pages)
         )
         reason = kept_original_reason(message=r.message, failure_step=r.failure_step)
+        reason_lines = result_fallback_reason_lines(r) if r.fallback_pages else []
+        reason_summary = result_fallback_reason_summary(r) if r.fallback_pages else ""
 
         if r.success and r.bytes_out is not None and r.percent_saved is not None:
             self._log_line(
@@ -1610,8 +1618,17 @@ class OptimiserFrame(ttk.Frame):
                 self._log_line(f"  {skip_line}")
             if r.fallback_pages:
                 self._log_line(fallback_line)
+                for reason_line in reason_lines:
+                    self._log_line(reason_line)
             if row_iid:
                 saved_badge = f"{r.percent_saved:.0f}%"
+                detail_parts = []
+                if skipped_checks:
+                    detail_parts.append(SKIP_CHECKS_REMINDER.strip())
+                if reason_summary:
+                    detail_parts.append(
+                        f"Left as original on pages: {reason_summary}."
+                    )
                 self._update_row(
                     row_iid,
                     status="Done",
@@ -1621,21 +1638,24 @@ class OptimiserFrame(ttk.Frame):
                     saved_pct=saved_badge,
                     time_s=f"{r.seconds:.1f} s",
                     skipped_checks=skipped_checks,
-                    status_detail=(
-                        SKIP_CHECKS_REMINDER.strip() if skipped_checks else ""
-                    ),
+                    status_detail=" ".join(detail_parts),
                 )
         else:
             self._log_line(format_kept_original_result(name, r))
             if r.fallback_pages:
                 self._log_line(fail_line)
+                for reason_line in reason_lines:
+                    self._log_line(reason_line)
             if row_iid:
+                fail_detail = reason
+                if reason_summary and reason_summary not in fail_detail:
+                    fail_detail = f"{fail_detail} Left as original on pages: {reason_summary}."
                 self._update_row(
                     row_iid,
                     status=KEPT_ORIGINAL_STATUS_LABEL,
                     original_mb=_fmt_size_mb(r.bytes_in) if r.bytes_in else "",
                     time_s=f"{r.seconds:.1f} s" if r.seconds else "",
-                    status_detail=reason,
+                    status_detail=fail_detail,
                     skipped_checks=False,
                 )
 

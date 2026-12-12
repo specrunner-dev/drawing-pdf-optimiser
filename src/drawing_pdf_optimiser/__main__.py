@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from .errors import format_kept_original_result, user_message
-from .pipeline import linework_skip_user_line, optimise
+from .pipeline import linework_skip_user_line, optimise, result_fallback_reason_lines
 from .presets import PRESETS
 from .run_log import log_failure
 
@@ -47,6 +47,8 @@ def main(argv: list[str] | None = None) -> int:
             if r.fallback_pages:
                 pages = ", ".join(map(str, r.fallback_pages))
                 print(f"  Left as original on pages: {pages}")
+                for reason_line in result_fallback_reason_lines(r):
+                    print(reason_line)
             skip_line = linework_skip_user_line(r.details.get("cadcomp") or {})
             if skip_line:
                 print(f"  {skip_line}")
@@ -58,6 +60,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"  These pages did not match the original closely enough: {pages}",
                     file=sys.stderr,
                 )
+                for reason_line in result_fallback_reason_lines(r):
+                    print(reason_line, file=sys.stderr)
             rc = 1
     return rc
 

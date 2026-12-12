@@ -310,6 +310,51 @@ class PageVisualResult:
     text_ink_check_failed: bool = False
 
 
+def _detail_field(detail: Any, name: str, default: Any = None) -> Any:
+    if isinstance(detail, dict):
+        return detail.get(name, default)
+    return getattr(detail, name, default)
+
+
+def user_fallback_reason(detail: Any) -> str:
+    """Short plain reason a page was left as the original, for display.
+
+    Accepts a PageVisualResult or its plain-dict form (the shape stored in
+    result.details). Unknown internal reasons fall back to the recorded
+    flags, then to a generic phrase. Only fixed plain phrases are returned,
+    never free text from a check result, so the result is safe to show and
+    safe to write to the run log.
+    """
+    raw = str(_detail_field(detail, "reason", "") or "")
+    if raw == "text differs":
+        return "text changed"
+    if raw == "text ink lost":
+        return "text ink lost"
+    if raw == "render failed":
+        return "render failed"
+    if raw == "render skipped (page too large)":
+        return "page too large to check"
+    if raw == "render size mismatch":
+        return "page size changed"
+    if raw == "render beyond 1 px tolerance":
+        return "image changed"
+    if raw.startswith("linework displacement"):
+        return "lines moved"
+    if raw == "page check timed out":
+        return "page check timed out"
+    if raw == "check worker crashed":
+        return "check worker crashed"
+    if raw == "invalid check result":
+        return "page check failed"
+    if _detail_field(detail, "text_ink_lost", False):
+        return "text ink lost"
+    if _detail_field(detail, "text_same", True) is False:
+        return "text changed"
+    if _detail_field(detail, "skipped_render", False):
+        return "render failed"
+    return "page looks different"
+
+
 # Checking is render-bound, so the number of pages checked is capped. Sets up to
 # CHECK_ALL_PAGES_UP_TO pages are checked in full. Bigger sets are sampled up to
 # MAX_CHECKED_PAGES pages (anchors, a spread of text pages, then an even coverage
