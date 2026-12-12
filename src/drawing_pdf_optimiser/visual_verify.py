@@ -32,6 +32,9 @@ _TEXT_TIMEOUT_S = 45
 # produce its result; past that the page fails closed (see _run_process_pool).
 _CHECK_PAGE_DEADLINE_S = _RENDER_TIMEOUT_S + _TEXT_TIMEOUT_S
 _CHECK_POLL_S = 0.2
+_CHECK_POOL_CLOSE_JOIN_TIMEOUT_S = 10.0
+_MAX_POOL_RESULT_BYTES = 1024 * 1024
+_MAX_POOL_RESULT_REASON_CHARS = 200
 # A helper that never prints its READY line must not hang the run (or block Cancel).
 _HELPER_READY_TIMEOUT_S = 60.0
 _HELPER_READY_POLL_S = 0.1
@@ -44,7 +47,12 @@ _LAST_FROZEN_VISUAL_POOL_PIDS: list[int] = []
 _ACTIVE_VISUAL_POOL: ThreadPoolExecutor | None = None
 _CHECK_POOL: Any | None = None
 _CHECK_POOL_HELPERS = 0
-_CHECK_POOL_TERMINATED = False
+# Incremented on every external terminate request. A check pass snapshots
+# the generation when it starts and stops when the value differs from its
+# snapshot, so a terminate that lands just after the snapshot is never
+# lost, while one that landed before the snapshot (an idle terminate with
+# no pass running) is part of the snapshot and cannot poison a later pass.
+_CHECK_POOL_TERMINATE_GENERATION = 0
 _CHECK_PASS_ACTIVE = False
 _WORKER_PARENT_PID: int | None = None
 _MAX_JOB_FRAME_BYTES = 4096
@@ -117,9 +125,24 @@ def terminate_active_frozen_worker() -> None:
             pass
 
 
+def _request_check_pool_termination() -> int:
+    """Record an external terminate request; return the new generation."""
+    global _CHECK_POOL_TERMINATE_GENERATION
+    _CHECK_POOL_TERMINATE_GENERATION += 1
+    return _CHECK_POOL_TERMINATE_GENERATION
+
+
 def terminate_active_visual_helpers() -> None:
     """Stop unfrozen parallel visual check threads (GUI shutdown / atexit)."""
-    global _ACTIVE_VISUAL_POOL, _CHECK_POOL_TERMINATED
+    global _ACTIVE_VISUAL_POOL
+    # Generation first, then kill the pools: a thread polling results wakes
+    # within one poll interval, sees the generation move past its snapshot
+    # and raises OptimiseCancelled instead of blocking on a result that
+    # will never arrive. The bump is unconditional: a pass that starts
+    # later snapshots the new value, so an idle terminate (shutdown with
+    # no run in flight) cannot poison the next pass, and a terminate that
+    # lands just after a pass snapshot is still seen by that pass.
+    _request_check_pool_termination()
     pool = _ACTIVE_VISUAL_POOL
     _ACTIVE_VISUAL_POOL = None
     if pool is not None:
@@ -127,13 +150,6 @@ def terminate_active_visual_helpers() -> None:
             pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
-    # Flag first, then kill the pool: a thread polling pool results wakes
-    # within one poll interval, sees the flag and raises OptimiseCancelled
-    # instead of blocking on a result that will never arrive. The flag is
-    # only set while a check pass is active, so an idle terminate (shutdown
-    # with no run in flight) cannot poison the next pass.
-    if _CHECK_POOL is not None or _CHECK_PASS_ACTIVE:
-        _CHECK_POOL_TERMINATED = True
     _terminate_check_pool()
 
 
@@ -2014,11 +2030,13 @@ def _init_check_worker() -> None:
             pass
 
 
-def _check_page_worker(task) -> dict:
-    """Run one page check in a pool worker; return plain primitives only.
+def _check_page_worker(task) -> str:
+    """Run one page check in a pool worker; return a JSON text result.
 
-    The parent builds the PageVisualResult, so no dataclass instances cross
-    the process boundary.
+    The payload is built from plain primitives and serialised with json,
+    never pickle, so nothing but JSON-safe values crosses back to the
+    parent. The parent re-validates every field (see
+    _page_result_from_pool_payload) before building the PageVisualResult.
     """
     if _WORKER_PARENT_PID is not None and os.getppid() != _WORKER_PARENT_PID:
         os._exit(1)
@@ -2030,7 +2048,7 @@ def _check_page_worker(task) -> dict:
         limits,
         compare_sample_text=compare_sample_text,
     )
-    return {
+    payload = {
         "page": result.page,
         "ok": result.ok,
         "text_same": result.text_same,
@@ -2043,25 +2061,107 @@ def _check_page_worker(task) -> dict:
         "text_ink_partly_checked": result.text_ink_partly_checked,
         "text_ink_check_failed": result.text_ink_check_failed,
     }
+    return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
 
 
 # The task function submitted to pool workers. Tests may substitute a
 # simulating worker by monkeypatching this name in the parent.
 _CHECK_PAGE_WORKER = _check_page_worker
 
+_POOL_RESULT_KEYS = frozenset(
+    {
+        "page",
+        "ok",
+        "text_same",
+        "px_not_explained",
+        "max_px_diff",
+        "max_disp_mm",
+        "reason",
+        "skipped_render",
+        "text_ink_lost",
+        "text_ink_partly_checked",
+        "text_ink_check_failed",
+    }
+)
 
-def _pool_worker_crashed(worker_pids: list[int]) -> bool:
-    """True when any original pool worker pid no longer exists (POSIX only)."""
-    if sys.platform.startswith("win"):
-        return False
-    for pid in worker_pids:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        except OSError:
-            pass
-    return False
+
+def _invalid_pool_result(page_number: int) -> PageVisualResult:
+    return PageVisualResult(
+        page=page_number,
+        ok=False,
+        text_same=False,
+        px_not_explained=0,
+        max_px_diff=0,
+        max_disp_mm=None,
+        reason="invalid check result",
+        skipped_render=False,
+    )
+
+
+def _is_plain_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _page_result_from_pool_payload(page_number: int, raw: Any) -> PageVisualResult:
+    """Build a result from a worker JSON payload, failing closed if malformed.
+
+    Only a JSON text payload within the size bound, decoding to an object
+    with exactly the expected keys and plain-typed values for the expected
+    page, is accepted. Anything else (bad JSON, wrong types, missing or
+    extra keys, a different page, oversize) returns a failed result for
+    this page only, so the page falls back to the original.
+    """
+    try:
+        if isinstance(raw, (str, bytes, bytearray)):
+            if len(raw) > _MAX_POOL_RESULT_BYTES:
+                return _invalid_pool_result(page_number)
+            payload = json.loads(raw)
+        else:
+            return _invalid_pool_result(page_number)
+        if not isinstance(payload, dict) or set(payload) != _POOL_RESULT_KEYS:
+            return _invalid_pool_result(page_number)
+        if not _is_plain_int(payload["page"]) or payload["page"] != page_number:
+            return _invalid_pool_result(page_number)
+        for key in (
+            "ok",
+            "text_same",
+            "skipped_render",
+            "text_ink_lost",
+            "text_ink_partly_checked",
+            "text_ink_check_failed",
+        ):
+            if not isinstance(payload[key], bool):
+                return _invalid_pool_result(page_number)
+        for key in ("px_not_explained", "max_px_diff"):
+            if not _is_plain_int(payload[key]) or payload[key] < 0:
+                return _invalid_pool_result(page_number)
+        disp = payload["max_disp_mm"]
+        if disp is not None:
+            if isinstance(disp, bool) or not isinstance(disp, (int, float)):
+                return _invalid_pool_result(page_number)
+            if not math.isfinite(float(disp)):
+                return _invalid_pool_result(page_number)
+            disp = float(disp)
+        reason = payload["reason"]
+        if not isinstance(reason, str) or len(reason) > _MAX_POOL_RESULT_REASON_CHARS:
+            return _invalid_pool_result(page_number)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in reason):
+            return _invalid_pool_result(page_number)
+        return PageVisualResult(
+            page=page_number,
+            ok=payload["ok"],
+            text_same=payload["text_same"],
+            px_not_explained=payload["px_not_explained"],
+            max_px_diff=payload["max_px_diff"],
+            max_disp_mm=disp,
+            reason=reason,
+            skipped_render=payload["skipped_render"],
+            text_ink_lost=payload["text_ink_lost"],
+            text_ink_partly_checked=payload["text_ink_partly_checked"],
+            text_ink_check_failed=payload["text_ink_check_failed"],
+        )
+    except Exception:
+        return _invalid_pool_result(page_number)
 
 
 def _pool_worker_processes(pool) -> list:
@@ -2072,6 +2172,72 @@ def _pool_worker_processes(pool) -> list:
     if not isinstance(procs, list):
         return []
     return list(procs)
+
+
+def _proc_crashed(proc: Any) -> bool:
+    """True when a worker process object shows a crash exit.
+
+    Real worker processes expose exitcode on every platform (None while
+    running, 0 for a clean exit or a maxtasksperchild recycle, nonzero for
+    a crash), so the label is right on Windows too. Objects without an
+    exitcode attribute fall back to liveness.
+    """
+    if hasattr(proc, "exitcode"):
+        try:
+            code = proc.exitcode
+        except Exception:
+            return False
+        return code is not None and code != 0
+    try:
+        return not proc.is_alive()
+    except Exception:
+        return False
+
+
+def _pool_worker_crashed(workers: Any) -> bool:
+    """True when any tracked pool worker crashed.
+
+    ``workers`` may be a pool, a list of worker process objects, or (legacy
+    pid-only form) a list of pids. Process objects are checked by exit
+    code, which works after a worker is replaced and on Windows. Bare pids
+    carry no exit code, so they keep the old POSIX existence check and
+    cannot report a crash on Windows; callers should track process
+    objects instead (see _refresh_tracked_pool_workers).
+    """
+    if workers is None:
+        return False
+    if not isinstance(workers, (list, tuple)):
+        return any(_proc_crashed(proc) for proc in _pool_worker_processes(workers))
+    items = list(workers)
+    if items and all(_is_plain_int(item) for item in items):
+        if sys.platform.startswith("win"):
+            return False
+        for pid in items:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except OSError:
+                pass
+        return False
+    return any(_proc_crashed(proc) for proc in items)
+
+
+def _refresh_tracked_pool_workers(pool, tracked: list) -> None:
+    """Remember every worker process object the pool has used so far.
+
+    The pool replaces recycled (maxtasksperchild) and crashed workers in
+    its live list, so checking only the current list would miss a crash
+    whose process object has already been swapped out. Keeping a
+    reference to each object seen keeps its exit code readable.
+    """
+    for proc in _pool_worker_processes(pool):
+        if not any(known is proc for known in tracked):
+            tracked.append(proc)
+
+
+def _tracked_pool_worker_crashed(tracked: list) -> bool:
+    return any(_proc_crashed(proc) for proc in tracked)
 
 
 def _terminate_check_pool(pool=None) -> None:
@@ -2122,9 +2288,11 @@ def _terminate_check_pool(pool=None) -> None:
     _run_bounded_quietly(pool.join, timeout_s=5.0)
 
 
-def _run_bounded_quietly(fn, *, timeout_s: float) -> None:
-    """Run fn() on a daemon thread, waiting at most timeout_s, ignoring errors."""
+def _run_bounded_quietly(fn, *, timeout_s: float) -> bool:
+    """Run fn() on a daemon thread, waiting at most timeout_s, ignoring errors.
 
+    Returns True when fn finished within the bound, False on timeout.
+    """
     def _run() -> None:
         try:
             fn()
@@ -2134,6 +2302,7 @@ def _run_bounded_quietly(fn, *, timeout_s: float) -> None:
     thread = threading.Thread(target=_run, daemon=True)
     thread.start()
     thread.join(timeout=timeout_s)
+    return not thread.is_alive()
 
 
 def _new_check_pool(helpers: int):
@@ -2163,6 +2332,18 @@ def find_failing_pages(
     compare_sample_text: bool = True,
 ) -> tuple[list[int], list[PageVisualResult]]:
     from .errors import OptimiseCancelled
+
+    # Snapshot the terminate generation for this whole check. A terminate
+    # bumps the generation; any path below then sees the move and stops,
+    # whenever it started. A terminate from before this snapshot is
+    # already included in it, so idle terminates cannot poison this pass.
+    terminate_generation = _CHECK_POOL_TERMINATE_GENERATION
+
+    def _terminate_requested() -> bool:
+        return _CHECK_POOL_TERMINATE_GENERATION != terminate_generation
+
+    def _stop_requested() -> bool:
+        return bool(cancel and cancel()) or _terminate_requested()
 
     n = len(_ensure_page_sizes(cand_path))
     if pages is not None:
@@ -2223,7 +2404,7 @@ def find_failing_pages(
 
     def _run_serial(workers: list[_FrozenJobWorker] | None) -> None:
         for i, p in enumerate(page_list):
-            if cancel and cancel():
+            if _stop_requested():
                 raise OptimiseCancelled()
             if progress:
                 progress(
@@ -2240,19 +2421,17 @@ def find_failing_pages(
         is what bounds the wait: past it the pool is terminated, that page is
         marked failed (fail closed, it falls back to the original), and the
         remaining pages are rerun on the thread path. Cancel and the
-        terminated flag are checked every poll interval, so a cancel stops
-        promptly even while a worker is hung. False means the pool itself is
-        unusable and the caller falls back to the thread path for all pages.
+        terminate generation are checked every poll interval, so a cancel
+        or an external terminate stops promptly even while a worker is
+        hung. False means the pool itself is unusable and the caller falls
+        back to the thread path for all pages.
         """
-        global _CHECK_POOL, _CHECK_POOL_HELPERS, _CHECK_POOL_TERMINATED, _CHECK_PASS_ACTIVE
+        global _CHECK_POOL, _CHECK_POOL_HELPERS, _CHECK_PASS_ACTIVE
         nonlocal completed
-        if _CHECK_POOL_TERMINATED:
-            # A terminate that arrived just before this pass must not be
-            # cleared by the pass starting: consume it and stop.
-            _CHECK_POOL_TERMINATED = False
+        if _terminate_requested():
             raise OptimiseCancelled()
         _CHECK_PASS_ACTIVE = True
-        if cancel and cancel():
+        if _stop_requested():
             _CHECK_PASS_ACTIVE = False
             raise OptimiseCancelled()
         if not page_list:
@@ -2265,9 +2444,14 @@ def find_failing_pages(
             return False
         _CHECK_POOL = pool
         _CHECK_POOL_HELPERS = helpers
-        worker_pids = [
-            w.pid for w in _pool_worker_processes(pool) if getattr(w, "pid", None)
-        ]
+        tracked_workers: list = []
+        _refresh_tracked_pool_workers(pool, tracked_workers)
+        if _terminate_requested():
+            # A terminate landed while the pool was starting: stop now
+            # instead of submitting work to a pool nobody will read.
+            _terminate_check_pool(pool)
+            _CHECK_PASS_ACTIVE = False
+            raise OptimiseCancelled()
         before = len(results)
         saved_completed = completed
         pending: dict = {}
@@ -2285,9 +2469,10 @@ def find_failing_pages(
                     time.monotonic() + _CHECK_PAGE_DEADLINE_S,
                 )
             while pending:
-                if _CHECK_POOL_TERMINATED or (cancel and cancel()):
+                if _stop_requested():
                     _terminate_check_pool(pool)
                     raise OptimiseCancelled()
+                _refresh_tracked_pool_workers(pool, tracked_workers)
                 progressed = False
                 for async_result in list(pending):
                     if not async_result.ready():
@@ -2295,22 +2480,9 @@ def find_failing_pages(
                     page_number, _deadline = pending.pop(async_result)
                     data = async_result.get()
                     results.append(
-                        PageVisualResult(
-                            page=int(data["page"]),
-                            ok=bool(data["ok"]),
-                            text_same=bool(data["text_same"]),
-                            px_not_explained=int(data["px_not_explained"]),
-                            max_px_diff=int(data["max_px_diff"]),
-                            max_disp_mm=data["max_disp_mm"],
-                            reason=str(data["reason"]),
-                            skipped_render=bool(data["skipped_render"]),
-                            text_ink_lost=bool(data["text_ink_lost"]),
-                            text_ink_partly_checked=bool(
-                                data["text_ink_partly_checked"]
-                            ),
-                            text_ink_check_failed=bool(data["text_ink_check_failed"]),
-                        )
+                        _page_result_from_pool_payload(page_number, data)
                     )
+                    _refresh_tracked_pool_workers(pool, tracked_workers)
                     done_pages.add(page_number)
                     _bump_progress()
                     progressed = True
@@ -2330,9 +2502,10 @@ def find_failing_pages(
                     if now > deadline
                 ]
                 if timed_out:
+                    _refresh_tracked_pool_workers(pool, tracked_workers)
                     reason = (
                         "check worker crashed"
-                        if _pool_worker_crashed(worker_pids)
+                        if _tracked_pool_worker_crashed(tracked_workers)
                         else "page check timed out"
                     )
                     _terminate_check_pool(pool)
@@ -2363,12 +2536,17 @@ def find_failing_pages(
                 pool.close()
                 pool.join()
 
-            _run_bounded_quietly(_close_and_join, timeout_s=10.0)
+            if not _run_bounded_quietly(
+                _close_and_join, timeout_s=_CHECK_POOL_CLOSE_JOIN_TIMEOUT_S
+            ):
+                # Bounded close and join timed out: fall back to the
+                # bounded terminate instead of leaving workers behind.
+                _terminate_check_pool(pool)
         except OptimiseCancelled:
             _terminate_check_pool(pool)
             raise
         except Exception as exc:
-            if _CHECK_POOL_TERMINATED or (cancel and cancel()):
+            if _stop_requested():
                 _terminate_check_pool(pool)
                 raise OptimiseCancelled()
             if _is_cancel_error(exc):
@@ -2383,7 +2561,6 @@ def find_failing_pages(
                 _CHECK_POOL = None
                 _CHECK_POOL_HELPERS = 0
             _CHECK_PASS_ACTIVE = False
-            _CHECK_POOL_TERMINATED = False
         results.sort(key=lambda r: r.page)
         return True
 
@@ -2391,7 +2568,7 @@ def find_failing_pages(
         workers: list[_FrozenJobWorker] | None,
         pages: list[int] | None = None,
     ) -> None:
-        from concurrent.futures import as_completed
+        from concurrent.futures import FIRST_COMPLETED, wait
 
         global _ACTIVE_VISUAL_POOL
         if pages is None:
@@ -2402,15 +2579,35 @@ def find_failing_pages(
         finished = False
         try:
             for p in pages:
-                if cancel and cancel():
+                if _stop_requested():
                     raise OptimiseCancelled()
                 fut = pool.submit(_check_page, p, workers)
                 pending[fut] = p
-            for fut in as_completed(pending):
-                if cancel and cancel():
+            # Poll with wait(timeout=...) instead of as_completed: a
+            # terminate from another thread cancels the queued futures
+            # and shuts this pool down, which never wakes as_completed,
+            # so it would block forever with running pages outstanding.
+            # Polling sees cancel and terminate within one interval.
+            remaining = set(pending)
+            while remaining:
+                if _stop_requested():
                     raise OptimiseCancelled()
-                results.append(fut.result())
-                _bump_progress()
+                done, remaining = wait(
+                    remaining,
+                    timeout=_CHECK_POLL_S,
+                    return_when=FIRST_COMPLETED,
+                )
+                if _stop_requested():
+                    raise OptimiseCancelled()
+                for fut in done:
+                    try:
+                        result = fut.result()
+                    except Exception as exc:
+                        if _is_cancel_error(exc):
+                            raise OptimiseCancelled() from exc
+                        raise
+                    results.append(result)
+                    _bump_progress()
             finished = True
         finally:
             if _ACTIVE_VISUAL_POOL is pool:

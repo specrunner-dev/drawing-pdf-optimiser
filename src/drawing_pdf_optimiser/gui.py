@@ -1660,6 +1660,22 @@ class OptimiserFrame(ttk.Frame):
                 )
 
 
+def _shutdown_pools() -> None:
+    """Terminate worker pools; runs off the GUI thread (see _on_app_exit)."""
+    try:
+        terminate_active_cadcomp_pool()
+    except Exception:
+        pass
+    try:
+        terminate_active_frozen_worker()
+    except Exception:
+        pass
+    try:
+        terminate_active_visual_helpers()
+    except Exception:
+        pass
+
+
 def _on_app_exit() -> None:
     if _MAIN_UI is not None:
         _MAIN_UI._cancel.set()
@@ -1670,9 +1686,14 @@ def _on_app_exit() -> None:
             except Exception:
                 pass
     _resolve_pending_encrypt_prompt(skip=True)
-    terminate_active_cadcomp_pool()
-    terminate_active_frozen_worker()
-    terminate_active_visual_helpers()
+    # Pool termination can block for many seconds while stuck workers are
+    # killed, so it must not run on the GUI thread: the window would
+    # freeze on close (and on cancel paths that reach exit). The cancel
+    # flag above already stops the worker at its next poll; the bounded
+    # termination itself finishes on this daemon thread.
+    threading.Thread(
+        target=_shutdown_pools, name="dpo-pool-shutdown", daemon=True
+    ).start()
 
 
 def _make_root() -> tk.Tk:
