@@ -153,7 +153,7 @@ def test_log_success_writes_capped_fallback_reasons_file_name_only(tmp_path):
         bytes_out=500,
         elapsed_s=0.1,
         file_name=str(tmp_path / "secret folder" / "plans.pdf"),
-        version="1.1.0b1",
+        version="1.1.0b2",
         fallback_reasons=[(p, "text changed") for p in range(100, 125)],
     )
     assert path is not None
@@ -179,7 +179,7 @@ def test_log_success_strips_unicode_format_chars(tmp_path):
         bytes_out=500,
         elapsed_s=0.1,
         file_name="plans.pdf",
-        version="1.1.0b1",
+        version="1.1.0b2",
         fallback_reasons=[(1, "text\u202e changed\u200f"), (2, "image changed")],
     )
     assert path is not None
@@ -203,7 +203,7 @@ def test_log_success_strips_c1_control_chars(tmp_path):
         bytes_out=500,
         elapsed_s=0.1,
         file_name="plans.pdf",
-        version="1.1.0b1",
+        version="1.1.0b2",
         fallback_reasons=[(1, "text\x9b changed\x85 here")],
     )
     assert path is not None
