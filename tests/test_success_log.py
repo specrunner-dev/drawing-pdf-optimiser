@@ -63,7 +63,7 @@ def test_log_success_line_shape_and_file_name_only(tmp_path):
         bytes_out=16_500_000,
         elapsed_s=12.34,
         file_name=str(tmp_path / "secret folder" / "plans.pdf"),
-        version="1.1.0b1",
+        version="1.1.0b2",
     )
     assert path is not None
     lines = _success_lines()
@@ -92,7 +92,7 @@ def test_success_lines_respect_the_size_cap(monkeypatch):
             bytes_out=500,
             elapsed_s=0.1,
             file_name="plans.pdf",
-            version="1.1.0b1",
+            version="1.1.0b2",
         )
     size = run_log.log_path().stat().st_size
     assert size <= 4000 + 2500
@@ -110,7 +110,7 @@ def test_file_name_is_sanitised_in_success_and_failure_lines(tmp_path):
         bytes_out=5,
         elapsed_s=0.1,
         file_name=str(tmp_path / bad_name),
-        version="1.1.0b1",
+        version="1.1.0b2",
     )
     text = _log_text()
     assert "file=bad?name?plans?.pdf" in text
@@ -137,7 +137,7 @@ def test_file_name_is_capped_in_log_lines():
         bytes_out=5,
         elapsed_s=0.1,
         file_name="x" * 300 + ".pdf",
-        version="1.1.0b1",
+        version="1.1.0b2",
     )
     line = _success_lines()[0]
     token = re.search(r"file=(\S+)", line)
@@ -159,7 +159,7 @@ def test_bad_ink_partly_count_writes_question_mark_not_dropped():
             bytes_out=50,
             elapsed_s=0.1,
             file_name="plans.pdf",
-            version="1.1.0b1",
+            version="1.1.0b2",
         )
         assert path is not None
     lines = _success_lines()
@@ -183,7 +183,7 @@ def test_success_line_carries_failed_count_and_bounds_elapsed_and_counts():
         bytes_out=50,
         elapsed_s=float("nan"),
         file_name="plans.pdf",
-        version="1.1.0b1",
+        version="1.1.0b2",
     )
     line = _success_lines()[0]
     assert "ink_check_failed_pages=2" in line
@@ -201,7 +201,7 @@ def test_success_line_carries_failed_count_and_bounds_elapsed_and_counts():
         bytes_out=50,
         elapsed_s=float("inf"),
         file_name="plans.pdf",
-        version="1.1.0b1",
+        version="1.1.0b2",
     )
     line = _success_lines()[1]
     assert "pages_checked=?/?" in line
