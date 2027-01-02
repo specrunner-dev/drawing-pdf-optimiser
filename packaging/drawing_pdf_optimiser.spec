@@ -52,7 +52,7 @@ version_info = VSVersionInfo(
                         StringStruct("CompanyName", "SpecRunner Limited"),
                         StringStruct("FileDescription", "Drawing PDF Optimiser"),
                         StringStruct("ProductName", "Drawing PDF Optimiser"),
-                        StringStruct("LegalCopyright", "Copyright 2026 SpecRunner Limited"),
+                        StringStruct("LegalCopyright", "Copyright 2026-2027 SpecRunner Limited"),
                         StringStruct("FileVersion", _app_version),
                         StringStruct("ProductVersion", _app_version),
                     ],
