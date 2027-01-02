@@ -23,4 +23,8 @@ makeappx pack /d msix\layout /p DrawingPDFOptimiser.msix
 
 Test locally with WACK before submission.
 
+## Partner Center licence terms
+
+Before you submit to the Microsoft Store, set **custom licence terms** in Microsoft Partner Center for Drawing PDF Optimiser. Do not rely on Microsoft's default **Standard Application License Terms**, which restrict reverse engineering and do not match this app's MIT licence. Paste or upload the MIT licence text from the repository `LICENSE` file (or equivalent wording your legal adviser approves) so Store users see terms that align with the shipped software.
+
 Unsigned builds are not intended for public distribution until they are Store-signed or otherwise code-signed. Prefer the Store build when it is available.

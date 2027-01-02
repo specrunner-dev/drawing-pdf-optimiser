@@ -1,6 +1,6 @@
 # Third-party notices: Drawing PDF Optimiser 1.1.0b2
 
-Copyright (c) 2026 SpecRunner Limited. Drawing PDF Optimiser is MIT-licensed (see LICENSE).
+Copyright (c) 2026-2027 SpecRunner Limited. Drawing PDF Optimiser is MIT-licensed (see LICENSE).
 It includes the components below, each under its own licence. Full licence texts are in the
 `licenses` folder next to this file in the installed app.
 
@@ -10,7 +10,7 @@ Portions of this software are copyright The FreeType Project (www.freetype.org).
 
 ## Source code offers and pointers
 
-- pikepdf 10.18.2 (MPL-2.0): https://github.com/pikepdf/pikepdf/tree/v10.18.2 and https://pypi.org/project/pikepdf/10.18.2/
+- pikepdf 10.18.3 (MPL-2.0): https://github.com/pikepdf/pikepdf/tree/v10.18.3 and https://pypi.org/project/pikepdf/10.18.3/
 - Drawing PDF Optimiser source: https://github.com/specrunner-dev/drawing-pdf-optimiser
 
 ## Runtime
@@ -26,7 +26,7 @@ Portions of this software are copyright The FreeType Project (www.freetype.org).
 
 | Component | Licence | Notes |
 |-----------|---------|-------|
-| pikepdf 10.18.2 | MPL-2.0 | |
+| pikepdf 10.18.3 | MPL-2.0 | |
 | qpdf 12.x | Apache-2.0 | NOTICE includes sphlib MIT |
 | OpenSSL 3.6.0 (static in qpdf) | Apache-2.0 | |
 | zlib 1.3.2 (static in qpdf) | Zlib | |
@@ -53,7 +53,7 @@ Portions of this software are copyright The FreeType Project (www.freetype.org).
 
 | Component | Licence | Notes |
 |-----------|---------|-------|
-| numpy 2.3.5 | BSD-3-Clause | |
+| numpy 2.4.6 | BSD-3-Clause | |
 | OpenBLAS | BSD-3-Clause | |
 | LAPACK | BSD-3-Clause-Open-MPI | |
 | libgfortran (GCC runtime) | GPL-3.0-or-later WITH GCC-exception-3.1 | Exception permits runtime linking; GPL text ships |
